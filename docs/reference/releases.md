@@ -23,6 +23,10 @@ This page tracks notable changes in Apache Superset Kubernetes Operator releases
 
 ## Unreleased
 
+### Added
+
+- Added `SupersetDatabase` and `SupersetDataset` resources for importing database connections and datasets into a Superset instance. Credentials are referenced from Kubernetes Secrets, generated asset UUIDs are retained in status, and deleting either resource retains its Superset asset.
+
 ### Changed
 
 - The Helm chart now documents its `nameOverride` and `fullnameOverride` values, and `image.pullPolicy` defaults to unset so the Kubernetes default applies. Rendered pull behavior is unchanged for the default image tag ([#531](https://github.com/apache/superset-kubernetes-operator/pull/531), [@villebro](https://github.com/villebro)).
