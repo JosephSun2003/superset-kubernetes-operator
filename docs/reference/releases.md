@@ -36,6 +36,15 @@ This page tracks notable changes in Apache Superset Kubernetes Operator releases
 - The operator's RBAC no longer grants `update` and `patch` on Jobs. Lifecycle task Jobs are only ever created and deleted, so the manager role (Kustomize and Helm) now requests just `get`, `list`, `watch`, `create` and `delete` ([#524](https://github.com/apache/superset-kubernetes-operator/pull/524), [@villebro](https://github.com/villebro)).
 - **Celery worker and Beat log at `info` by default.** They used to run at Celery's own default of `warning`, and now run at the resolved `logLevel` (default `info`), so they produce more log output. Set `logLevel: warning` on `celeryWorker` and `celeryBeat`, or at the top level, to keep the previous volume. A custom `command` is unchanged and must pass `--loglevel` itself ([#487](https://github.com/apache/superset-kubernetes-operator/pull/487), [@EkVid](https://github.com/EkVid)).
 - Every rendered `superset_config.py` now sets `LOG_LEVEL`, so upgrading the operator rolls every Python component once and reruns the `init` lifecycle task once ([#487](https://github.com/apache/superset-kubernetes-operator/pull/487), [@EkVid](https://github.com/EkVid)).
+- **Breaking:** Connections are now consolidated to a single `connectionSpec`. As such, connection fields have become nested with fields such as `port`,`host`, and others now consolidated. The migration is detailed as follows:
+```
+[Add in fields that have changed]
+```
+New configurations will change as follows:
+```
+[Show example configuration change with example values]
+```
+[@JosephSun2003](https://github.com/JosephSun2003).
 
 ### Fixed
 
