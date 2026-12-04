@@ -90,12 +90,13 @@ spec:
     seed:
       cronSchedule: "0 2 * * *"  # daily at 2 AM UTC
       source:
-        host: postgres-prod.db.svc
-        database: superset_prod
-        username: prod_reader
-        passwordFrom:
-          name: prod-reader-creds
-          key: password
+        connection:
+          host: postgres-prod.db.svc
+          database: superset_prod
+          username: prod_reader
+          passwordFrom:
+            name: prod-reader-creds
+            key: password
 ```
 
 When a schedule is configured, the operator automatically re-runs the full lifecycle pipeline (seed → migrate → rotate → init) each time a cron tick boundary is crossed. The `trigger` field remains functional for manual overrides on top of the schedule — both contribute independently.
@@ -461,21 +462,22 @@ spec:
     seed:
       trigger: "2026-05-09-v1"       # change to re-seed
       source:
-        hostFrom:
-          name: prod-reader-connection
-          key: host
-        portFrom:
-          name: prod-reader-connection
-          key: port
-        databaseFrom:
-          name: prod-reader-connection
-          key: dbname
-        usernameFrom:
-          name: prod-reader-connection
-          key: user                  # read-only on production
-        passwordFrom:
-          name: prod-reader-creds
-          key: password
+        connection:
+          hostFrom:
+            name: prod-reader-connection
+            key: host
+          portFrom:
+            name: prod-reader-connection
+            key: port
+          databaseFrom:
+            name: prod-reader-connection
+            key: dbname
+          usernameFrom:
+            name: prod-reader-connection
+            key: user                  # read-only on production
+          passwordFrom:
+            name: prod-reader-creds
+            key: password
       excludeTables:
         - tab_state
       excludeTableData:

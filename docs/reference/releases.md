@@ -38,7 +38,7 @@ This page tracks notable changes in Apache Superset Kubernetes Operator releases
 - Every rendered `superset_config.py` now sets `LOG_LEVEL`, so upgrading the operator rolls every Python component once and reruns the `init` lifecycle task once ([#487](https://github.com/apache/superset-kubernetes-operator/pull/487), [@EkVid](https://github.com/EkVid)).
 - **Breaking:** Connections are now consolidated to a single `connectionSpec`. As such, connection fields have become nested with fields such as `port`,`host`, and others now consolidated. The migration is detailed as follows:
 ```
-[Add in fields that have changed]
+[List all fields that have changed]
 ```
 New configurations will change as follows:
 ```
