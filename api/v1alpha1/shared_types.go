@@ -201,7 +201,7 @@ type ConnectionSpec struct {
 	// +optional
 	HostFrom *corev1.SecretKeySelector `json:"hostFrom,omitempty"`
 
-	// Database port, defaults per type (metastore.type in the case of SeedSourceSpec)
+	// Database port, defaults per type
 	// (5432 for PostgreSQL, 3306 for MySQL)
 	// when Port and PortFrom are unset.
 	// +optional
