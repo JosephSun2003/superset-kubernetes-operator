@@ -26,7 +26,8 @@ This guide covers the patterns, conventions, and testing philosophy that govern 
 
 See [Architecture](../architecture/overview.md) for the structural overview (CRD hierarchy, configuration model, config rendering) and [Internals](../architecture/internals.md) for runtime behavior (reconciliation lifecycle, parent-owned resource reconciliation, status reporting). Key points:
 
-- **Single public CRD**: `Superset` resolves shared spec (top-level + per-component) into parent-owned Kubernetes resources
+- **Primary public CRD**: `Superset` resolves shared spec (top-level + per-component) into parent-owned Kubernetes resources
+  - *Secondary public CRDs*: `SupersetDatabase` and `SupersetDataset` resolve the flow of information into `Superset` from external databases, decoupling the importing of information to a running `Superset`.
 - **6 deployment components + lifecycle tasks**: web server, Celery worker, Celery beat, Flower, websocket, MCP, and task Jobs for seed/migrate/rotate/init
 - **Pure Go packages** (no controller-runtime dependency): `internal/resolution/` (spec flattening), `internal/config/` (Python rendering), `internal/common/` (shared types), `internal/schedule/` (cron tick computation)
 - **Parent resolves and executes**: All layering, lifecycle orchestration, resource reconciliation, and status projection live in the parent controller

@@ -37,9 +37,11 @@ A `Superset` CR controls all of the above plus arbitrary Python configuration vi
 
 Supervised upgrade approval is object-local and uses the `superset.apache.org/approve-upgrade` annotation on the `Superset` CR. This is not a separate authorization boundary from `Superset` write access: anyone with permission to patch or update the `Superset` resource can approve an image change by setting the annotation to the approval token recorded in `status.lifecycle.upgrade.approvalToken`. Clusters that need a distinct approver role that cannot modify the parent CR spec should enforce that separation with an external admission policy or a separate approval API.
 
-### Single Public CRD
+### The Public CRDs
 
-The operator exposes one public custom resource, `Superset`. Component Deployments, Services, ConfigMaps, HPAs, PDBs, lifecycle task Jobs, networking, monitoring, and NetworkPolicies are reconciled as parent-owned Kubernetes resources. The `superset-editor-role`, `superset-admin-role`, and `superset-viewer-role` ClusterRoles bundled with the Kustomize install (the Helm chart does not ship them) therefore only need permissions for the `supersets` resource and its status subresource.
+The operator exposes one primary public custom resource, `Superset`. Component Deployments, Services, ConfigMaps, HPAs, PDBs, lifecycle task Jobs, networking, monitoring, and NetworkPolicies are reconciled as parent-owned Kubernetes resources. The `superset-editor-role`, `superset-admin-role`, and `superset-viewer-role` ClusterRoles bundled with the Kustomize install (the Helm chart does not ship them) therefore only need permissions for the `supersets` resource and its status subresource.
+
+The operator can also expose two other public custom resources, `SupersetDatabase` and `SupersetDataset`. These serve only to feed information to the `Superset` resources information from external databases, unable to touch or change anything in `Superset`.
 
 ### ServiceAccount Selection Is Part of CR Write Access
 

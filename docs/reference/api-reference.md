@@ -1763,7 +1763,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `connection` _[ConnectionSpec](#connectionspec)_ | Valkey connection configuration. Key things: - Includes (as well as their secret references) - Host - Port - Username - Password - Database name (extra, can be ignored) - Default port number of 6379 at runtime when neither port nor portFrom is set. |  | Optional: \{\} <br /> |
+| `connection` _[ConnectionSpec](#connectionspec)_ | Valkey connection configuration. Includes (as well as their secret references): - Host - Port - Username - Password - Database name (extra, can be ignored) Default port number of 6379 at runtime when neither port nor portFrom is set. |  | Optional: \{\} <br /> |
 | `ssl` _[ValkeySSLSpec](#valkeysslspec)_ | SSL/TLS configuration. When set, enables SSL for the Valkey connection. |  | Optional: \{\} <br /> |
 | `cache` _[ValkeyCacheSpec](#valkeycachespec)_ | General cache (CACHE_CONFIG). Default: db=1, prefix="superset_", timeout=300s. |  | Optional: \{\} <br /> |
 | `dataCache` _[ValkeyCacheSpec](#valkeycachespec)_ | Data/query results cache (DATA_CACHE_CONFIG). Default: db=2, prefix="superset_data_", timeout=86400s. |  | Optional: \{\} <br /> |
