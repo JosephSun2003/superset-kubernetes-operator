@@ -40,7 +40,6 @@ A parent-child CRD matches the actual ownership model:
 - The controller reconciles Deployments, Services, ConfigMaps, HPAs, PDBs, lifecycle task Jobs, networking, monitoring, and NetworkPolicies as parent-owned secondary resources.
 - The `Superset` status subresource is the canonical visibility surface for component readiness, resource references, lifecycle task progress, and failure messages.
 - `Superset` resource can persist with or without outside connections.
-  - external connections can fail and leave the primary `Superset` resource untouched.
 
 This keeps the public API small, avoids partially managed intermediate custom resources, and makes `kubectl describe superset <name>` the place to inspect the state of the whole installation.
 

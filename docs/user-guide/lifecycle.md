@@ -91,7 +91,9 @@ spec:
       cronSchedule: "0 2 * * *"  # daily at 2 AM UTC
       source:
         connection:
-          host: postgres-prod.db.svc
+          hostFrom:
+            name: prod-reader-connection
+            key: host
           database: superset_prod
           username: prod_reader
           passwordFrom:
@@ -452,12 +454,13 @@ spec:
     key: secret-key
   metastore:
     type: PostgreSQL
-    host: postgres-staging.db.svc
-    database: superset_staging
-    username: superset_admin         # needs CREATEDB rights
-    passwordFrom:
-      name: staging-db-creds
-      key: password
+    connection:
+      host: postgres-staging.db.svc
+      database: superset_staging
+      username: superset_admin         # needs CREATEDB rights
+      passwordFrom:
+        name: staging-db-creds
+        key: password
   lifecycle:
     seed:
       trigger: "2026-05-09-v1"       # change to re-seed
@@ -520,12 +523,15 @@ spec:
         repository: my-registry/custom-tools
         tag: "v1"
       source:
-        host: postgres-prod.db.svc
-        database: superset_prod
-        username: prod_reader
-        passwordFrom:
-          name: prod-reader-creds
-          key: password
+        connection:
+          hostFrom:
+            name: prod-reader-connection
+            key: host
+          database: superset_prod
+          username: prod_reader
+          passwordFrom:
+            name: prod-reader-creds
+            key: password
 ```
 
 When a custom command is set, the operator still injects all env vars (`SUPERSET_OPERATOR__SEED_SRC_*` and `SUPERSET_OPERATOR__DB_*`) so your script can use them.
