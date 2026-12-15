@@ -90,13 +90,16 @@ func (r *SupersetDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setAvailable(metav1.ConditionFalse, "InvalidSpec", err.Error())
 		return finish(ctrl.Result{})
 	}
+	// Re-import is driven by the child spec, its stable UUID, the parent
+	// name, and the runner script. Parent generation and the web-server
+	// image are deliberately excluded so parent edits and image upgrades
+	// do not re-import (and overwrite) already imported assets.
 	checksum := importChecksum(struct {
 		Spec any
 		UUID string
 		Parent types.NamespacedName
-		ParentGeneration int64
-		Image, Version, Script string
-	}{database.Spec, *database.Status.UUID, types.NamespacedName{Namespace: parent.Parent.Namespace, Name: parent.Parent.Name}, parent.Parent.Generation, input.Image, input.Version, ImportRunnerScript})
+		Script string
+	}{database.Spec, *database.Status.UUID, types.NamespacedName{Namespace: parent.Parent.Namespace, Name: parent.Parent.Name}, ImportRunnerScript})
 	if database.Status.Checksum == checksum && database.Status.ObservedGeneration == database.Generation && conditionTrue(database.Status.Conditions, supersetv1alpha1.ConditionTypeAvailable) {
 		setAvailable(metav1.ConditionTrue, "Imported", "Database is registered in Superset")
 		return finish(ctrl.Result{})
