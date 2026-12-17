@@ -93,7 +93,7 @@ func (r *SupersetDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	if added, err := persistUUIDIfMissing(ctx, r.Client, dataset); err != nil { return ctrl.Result{}, err } else if added { return ctrl.Result{Requeue: true}, nil }
 	if conflict, err := r.datasetConflict(ctx, dataset); err != nil { return ctrl.Result{}, err } else if conflict {
-		setAvailable(metav1.ConditionFalse, "Conflict", "Another SupersetDataset claims this table name or UUID")
+		setAvailable(metav1.ConditionFalse, "Conflict", "Another SupersetDataset claims this database, catalog, schema, table, or UUID")
 		return finish(ctrl.Result{})
 	}
 	input, err := buildDatasetImportInput(dataset, database, parent.Parent, parent.URL)
@@ -160,7 +160,12 @@ func (r *SupersetDatasetReconciler) datasetConflict(ctx context.Context, current
 	for i := range list.Items {
 		other := &list.Items[i]
 		if other.Name == current.Name || other.DeletionTimestamp != nil { continue }
-		if other.Spec.TableName == current.Spec.TableName || (current.Status.UUID != nil && other.Status.UUID != nil && *other.Status.UUID == *current.Status.UUID) { return true, nil }
+		sameDataset := other.Spec.DatabaseRef.Name == current.Spec.DatabaseRef.Name &&
+			other.Spec.TableName == current.Spec.TableName &&
+			valueOrEmpty(other.Spec.Catalog) == valueOrEmpty(current.Spec.Catalog) &&
+			valueOrEmpty(other.Spec.Schema) == valueOrEmpty(current.Spec.Schema)
+		sameUUID := current.Status.UUID != nil && other.Status.UUID != nil && *other.Status.UUID == *current.Status.UUID
+		if (sameDataset || sameUUID) && otherImportResourceWins(current, other) { return true, nil }
 	}
 	return false, nil
 }
