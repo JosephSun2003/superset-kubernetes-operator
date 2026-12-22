@@ -233,7 +233,7 @@ func (r *SupersetDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			requests := make([]reconcile.Request, 0, len(list.Items))
 			for i := range list.Items {
-				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+				requests = append(requests, reconcile.Request{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name})
 			}
 			return requests
 		})).Complete(r)

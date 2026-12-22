@@ -36,11 +36,9 @@ import (
 // container whose termination log carries the runner's classification message.
 func failedImportPod(name, jobName, labelKey, message string) *corev1.Pod {
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: "default",
-			Labels:    map[string]string{labelKey: jobName},
-		},
+		Name:      name,
+		Namespace: "default",
+		Labels:    map[string]string{labelKey: jobName},
 	}
 	if message != "" {
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
@@ -56,7 +54,7 @@ func failedImportPod(name, jobName, labelKey, message string) *corev1.Pod {
 func TestImportJobFailureDetail(t *testing.T) {
 	ctx := context.Background()
 	job := func(name string) *batchv1.Job {
-		return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+		return &batchv1.Job{Name: name, Namespace: "default"}
 	}
 
 	t.Run("parses a terminated container message", func(t *testing.T) {

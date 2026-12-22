@@ -92,7 +92,7 @@ func databaseFixture() *supersetv1alpha1.SupersetDatabase {
 
 func TestSupersetDatabaseReconcile(t *testing.T) {
 	ctx := context.Background()
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "db"}}
+	req := ctrl.Request{Namespace: "default", Name: "db"}
 	newReconciler := func(t *testing.T, objs ...client.Object) (*SupersetDatabaseReconciler, client.Client) {
 		c := importTestClient(t, objs...)
 		return &SupersetDatabaseReconciler{Client: c, Scheme: testScheme(t)}, c
@@ -253,7 +253,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 
 		// Once the 1h TTL garbage-collects the Job, the Owns(Job) watch fires
 		// a reconcile that must not recreate (and re-run) the failed import.
-		if err := c.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobKey.Name, Namespace: jobKey.Namespace}}); err != nil {
+		if err := c.Delete(ctx, &batchv1.Job{Name: jobKey.Name, Namespace: jobKey.Namespace}); err != nil {
 			t.Fatal(err)
 		}
 		if res, err = r.Reconcile(ctx, req); err != nil || res != (ctrl.Result{}) {
@@ -495,7 +495,7 @@ func readyDatabase() *supersetv1alpha1.SupersetDatabase {
 
 func TestSupersetDatasetReconcile(t *testing.T) {
 	ctx := context.Background()
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "ds"}}
+	req := ctrl.Request{Namespace: "default", Name: "ds"}
 	newReconciler := func(t *testing.T, objs ...client.Object) (*SupersetDatasetReconciler, client.Client) {
 		c := importTestClient(t, objs...)
 		return &SupersetDatasetReconciler{Client: c, Scheme: testScheme(t)}, c
@@ -664,7 +664,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 
 		// Once the 1h TTL garbage-collects the Job, the Owns(Job) watch fires
 		// a reconcile that must not recreate (and re-run) the failed import.
-		if err := c.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobKey.Name, Namespace: jobKey.Namespace}}); err != nil {
+		if err := c.Delete(ctx, &batchv1.Job{Name: jobKey.Name, Namespace: jobKey.Namespace}); err != nil {
 			t.Fatal(err)
 		}
 		if res, err = r.Reconcile(ctx, req); err != nil || res != (ctrl.Result{}) {
