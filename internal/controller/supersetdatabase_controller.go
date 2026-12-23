@@ -89,7 +89,7 @@ func (r *SupersetDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if added, err := persistUUIDIfMissing(ctx, r.Client, database); err != nil {
 		return ctrl.Result{}, err
 	} else if added {
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: importRequeueInterval}, nil
 	}
 	if conflict, err := r.databaseConflict(ctx, database); err != nil {
 		return ctrl.Result{}, err
@@ -146,8 +146,7 @@ func (r *SupersetDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	database.Status.Checksum = checksum
 	switch state {
 	case importJobSucceeded:
-		latest := &supersetv1alpha1.Superset{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: parent.Parent.Namespace, Name: parent.Parent.Name}, latest); err != nil || latest.Generation != parent.Parent.Generation {
+		if !r.parentUnchanged(ctx, parent.Parent) {
 			setAvailable(metav1.ConditionFalse, "ParentChanged", "Superset changed during import")
 			return finish(ctrl.Result{RequeueAfter: importRequeueInterval})
 		}
@@ -161,41 +160,68 @@ func (r *SupersetDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// cannot be fixed by rerunning the same import, so they are recorded
 		// without consuming a retry; the checksum recorded above arms the
 		// no-retry guard on later reconciles.
-		category, status := "", "unknown"
-		if job != nil {
-			category, status = importJobFailureDetail(ctx, r.Client, job)
-		}
-		switch category {
-		case importFailureConfigError:
-			setAvailable(metav1.ConditionFalse, reasonUnableToAccess, fmt.Sprintf("Import Job failed with a client error (HTTP %s); the Superset API rejected the import configuration, so it is not retried — fix the configuration and update the spec to retry", status))
-			return finish(ctrl.Result{})
-		case importFailureIdentityCollision:
-			setAvailable(metav1.ConditionFalse, reasonIdentityCollision, "Import did not create the database: an existing Superset database with the same name was matched and updated in place, so retrying is pointless — resolve the name collision in Superset and update the spec to retry")
-			return finish(ctrl.Result{})
-		}
-		previousAvailable := meta.FindStatusCondition(database.Status.Conditions, supersetv1alpha1.ConditionTypeAvailable)
-		failureRecorded := previousAvailable != nil && previousAvailable.Reason == "ImportFailed" && job != nil && database.Status.JobUID == string(job.UID)
-		if !failureRecorded {
-			database.Status.RetryCount++
-		}
-		setAvailable(metav1.ConditionFalse, "ImportFailed", fmt.Sprintf("Import Job failed (attempt %d of %d)", database.Status.RetryCount, maxImportRetries))
-		database.Status.ObservedGeneration = database.Generation
-		if err := patchStatusIfChanged(ctx, r.Client, database, original, original.Status, database.Status); err != nil {
-			return ctrl.Result{}, err
-		}
-		if database.Status.RetryCount < maxImportRetries && job != nil {
-			policy := metav1.DeletePropagationForeground
-			if err := r.Delete(ctx, job, client.PropagationPolicy(policy)); err != nil && !apierrors.IsNotFound(err) {
-				return ctrl.Result{}, fmt.Errorf("delete failed import Job before retry: %w", err)
-			}
-		}
-		return ctrl.Result{RequeueAfter: importRequeueInterval}, nil
+		return r.handleImportJobFailure(ctx, database, original, job)
 	case importJobCreated, importJobPending, importJobRunning, importJobStale:
 		setAvailable(metav1.ConditionFalse, string(state), "Import Job is not complete")
 		return finish(ctrl.Result{RequeueAfter: importRequeueInterval})
 	default:
 		return ctrl.Result{}, fmt.Errorf("unknown database import Job state %q", state)
 	}
+}
+
+// parentUnchanged re-reads the parent and reports whether it still carries
+// the generation observed when the import Job was created; a parent that
+// changed mid-import invalidates the completed import.
+func (r *SupersetDatabaseReconciler) parentUnchanged(ctx context.Context, parent *supersetv1alpha1.Superset) bool {
+	latest := &supersetv1alpha1.Superset{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: parent.Name}, latest); err != nil {
+		return false
+	}
+	return latest.Generation == parent.Generation
+}
+
+// handleImportJobFailure records a failed import Job. Client-side
+// configuration errors and identity collisions cannot be fixed by rerunning
+// the same import, so they are recorded without consuming a retry; the
+// checksum already recorded in the status arms the no-retry guard on later
+// reconciles. Any other failure increments the retry counter once per Job,
+// deletes the failed Job while retries remain so the next reconcile recreates
+// it, and requeues for the replacement attempt.
+func (r *SupersetDatabaseReconciler) handleImportJobFailure(ctx context.Context, database *supersetv1alpha1.SupersetDatabase, original *supersetv1alpha1.SupersetDatabase, job *batchv1.Job) (ctrl.Result, error) {
+	setAvailable := func(status metav1.ConditionStatus, reason, message string) {
+		setCondition(&database.Status.Conditions, supersetv1alpha1.ConditionTypeAvailable, status, reason, message, database.Generation)
+	}
+	category, status := "", importFailureStatusUnknown
+	if job != nil {
+		category, status = importJobFailureDetail(ctx, r.Client, job)
+	}
+	switch category {
+	case importFailureConfigError:
+		setAvailable(metav1.ConditionFalse, reasonUnableToAccess, fmt.Sprintf("Import Job failed with a client error (HTTP %s); the Superset API rejected the import configuration, so it is not retried — fix the configuration and update the spec to retry", status))
+		database.Status.ObservedGeneration = database.Generation
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r.Client, database, original, original.Status, database.Status)
+	case importFailureIdentityCollision:
+		setAvailable(metav1.ConditionFalse, reasonIdentityCollision, "Import did not create the database: an existing Superset database with the same name was matched and updated in place, so retrying is pointless — resolve the name collision in Superset and update the spec to retry")
+		database.Status.ObservedGeneration = database.Generation
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r.Client, database, original, original.Status, database.Status)
+	}
+	previousAvailable := meta.FindStatusCondition(database.Status.Conditions, supersetv1alpha1.ConditionTypeAvailable)
+	failureRecorded := previousAvailable != nil && previousAvailable.Reason == "ImportFailed" && job != nil && database.Status.JobUID == string(job.UID)
+	if !failureRecorded {
+		database.Status.RetryCount++
+	}
+	setAvailable(metav1.ConditionFalse, "ImportFailed", fmt.Sprintf("Import Job failed (attempt %d of %d)", database.Status.RetryCount, maxImportRetries))
+	database.Status.ObservedGeneration = database.Generation
+	if err := patchStatusIfChanged(ctx, r.Client, database, original, original.Status, database.Status); err != nil {
+		return ctrl.Result{}, err
+	}
+	if database.Status.RetryCount < maxImportRetries && job != nil {
+		policy := metav1.DeletePropagationForeground
+		if err := r.Delete(ctx, job, client.PropagationPolicy(policy)); err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("delete failed import Job before retry: %w", err)
+		}
+	}
+	return ctrl.Result{RequeueAfter: importRequeueInterval}, nil
 }
 
 func (r *SupersetDatabaseReconciler) databaseConflict(ctx context.Context, current *supersetv1alpha1.SupersetDatabase) (bool, error) {

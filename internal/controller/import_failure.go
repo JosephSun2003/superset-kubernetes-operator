@@ -43,6 +43,11 @@ const (
 	// a foreign Superset asset claimed the import identity, so no asset was
 	// created for this import.
 	importFailureIdentityCollision = "identity_collision"
+	// importFailureStatusUnknown is the placeholder status surfaced in
+	// condition messages when the runner's failure classification carries
+	// no status value, or the failed Job's pod is no longer available to
+	// read one from.
+	importFailureStatusUnknown = "unknown"
 )
 
 // Job-name labels the Job controller stamps on pods. Modern clusters use the
@@ -88,7 +93,7 @@ func importJobFailureDetail(ctx context.Context, c client.Client, job *batchv1.J
 					continue
 				}
 				if detail.Status == nil {
-					return detail.Category, "unknown"
+					return detail.Category, importFailureStatusUnknown
 				}
 				return detail.Category, fmt.Sprintf("%v", detail.Status)
 			}

@@ -99,7 +99,7 @@ func TestResolveWebServerImage(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			parent, _ := importTestParent("parent")
+			parent, _ := importTestParent()
 			tc.mutate(parent)
 			image, version := resolveWebServerImage(parent)
 			if image != tc.wantImage || version != tc.wantVersion {
@@ -128,7 +128,7 @@ func importTestDatabase() *supersetv1alpha1.SupersetDatabase {
 }
 
 func TestBuildDatabaseImportInput(t *testing.T) {
-	parent, _ := importTestParent("parent")
+	parent, _ := importTestParent()
 
 	t.Run("uriFrom with defaults", func(t *testing.T) {
 		in, err := buildDatabaseImportInput(importTestDatabase(), parent, "")
@@ -221,7 +221,7 @@ func TestBuildDatabaseImportInput(t *testing.T) {
 			{JSONPath: "$.credentials", ValueFrom: importTestSelector("extra", "creds")},
 			{JSONPath: "$.token", ValueFrom: importTestSelector("extra", "token")},
 		}
-		p6, _ := importTestParent("parent")
+		p6, _ := importTestParent()
 		p6.Spec.Image.Tag = "6.1.0"
 		in, err := buildDatabaseImportInput(db, p6, "")
 		if err != nil {
@@ -234,7 +234,7 @@ func TestBuildDatabaseImportInput(t *testing.T) {
 			t.Errorf("unexpected ENCRYPTED_EXTRA_1: %+v", in.Secrets["ENCRYPTED_EXTRA_1"])
 		}
 
-		p5, _ := importTestParent("parent")
+		p5, _ := importTestParent()
 		p5.Spec.Image.Tag = "6.0.0"
 		if _, err := buildDatabaseImportInput(db, p5, ""); err == nil || !strings.Contains(err.Error(), "6.1.0") {
 			t.Errorf("expected version error, got %v", err)
@@ -288,7 +288,7 @@ func importTestDataset() *supersetv1alpha1.SupersetDataset {
 }
 
 func TestBuildDatasetImportInput(t *testing.T) {
-	parent, _ := importTestParent("parent")
+	parent, _ := importTestParent()
 
 	t.Run("physical table", func(t *testing.T) {
 		in, err := buildDatasetImportInput(importTestDataset(), importTestDatabase(), parent, "http://svc:8088")
