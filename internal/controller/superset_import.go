@@ -73,14 +73,20 @@ func buildDatabaseImportInput(database *supersetv1alpha1.SupersetDatabase, paren
 		return importInput{}, fmt.Errorf("one of connection or uriFrom is required")
 	}
 	image, version := resolveWebServerImage(parent)
-	if len(database.Spec.EncryptedExtraFrom) > 0 && !supersetVersionAtLeast(version, 6, 1) {
-		return importInput{}, fmt.Errorf("encryptedExtraFrom requires Superset 6.1.0 or later; configured version is %q", version)
+	if len(database.Spec.EncryptedExtraFrom) > 0 && !supersetVersionAtLeast(version, 6, 0) {
+		return importInput{}, fmt.Errorf("encryptedExtraFrom requires Superset 6.0.0 or later; configured version is %q", version)
 	}
 	if endpoint == "" {
 		service, port := webServerServiceRef(parent)
 		endpoint = "http://" + net.JoinHostPort(service, strconv.Itoa(int(port)))
 	}
 	settings := map[string]string{"kind": "database", "name": database.Spec.Name, "engine": valueOrEmpty(database.Spec.Engine), "uuid": valueOrEmpty(database.Status.UUID), "endpoint": endpoint}
+	if len(database.Spec.EncryptedExtraFrom) > 0 {
+		// Lets the runner branch between Superset 6.0 (plaintext
+		// encrypted_extra in the import bundle) and 6.1+ (masked doc plus
+		// encrypted_extra_secrets). Not part of the import checksum.
+		settings["superset_version"] = version
+	}
 	secrets := map[string]*corev1.SecretKeySelector{
 		"SUPERSET_USERNAME": database.Spec.APIAuth.UsernameFrom.DeepCopy(),
 		"SUPERSET_PASSWORD": database.Spec.APIAuth.PasswordFrom.DeepCopy(),
