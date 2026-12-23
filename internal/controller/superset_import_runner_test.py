@@ -469,13 +469,19 @@ class SupersetImportRunnerTest(unittest.TestCase):
         self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
 
     def test_database_update_puts_real_credentials(self):
+        private_key = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "b3BlbnNzaC1rZXktdjEAAAAABG9ja2Vycw==\n"
+            "-----END OPENSSH PRIVATE KEY-----\n"
+        )
         env = {
             "DATABASE_URI": "postgresql://svc_acc:Sup3r%21secret@db.example.com:5432/analytics",
             "SSH_TUNNEL": json.dumps({"server": "bastion.example.com", "port": "22", "username": "tunnel"}),
             "SSH_TUNNEL_PASSWORD": "tunnelpw",
             "SSH_TUNNEL_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----",
             "SSH_TUNNEL_PRIVATE_KEY_PASSWORD": "keypw",
-            "ENCRYPTED_EXTRA_1": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_1": private_key,
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
             "DB_HOST": "ignored.example.com",
         }
         settings = {
@@ -486,7 +492,9 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "allow_file_upload": "false",
             "expose_in_sqllab": "true",
             "impersonate_user": "false",
-            "encrypted_extra_path_1": "$.parameters",
+            "superset_version": "6.1.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
         }
         out, _ = self.run_runner(settings, env)
 
@@ -503,7 +511,16 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 "allow_file_upload": False,
                 "expose_in_sqllab": True,
                 "impersonate_user": False,
-                "masked_encrypted_extra": json.dumps({"$.parameters": '{"service_name":"prod"}'}),
+                # The PUT carries the NESTED operator-managed document with
+                # real values: the unparseable PEM string as a leaf string and
+                # the JSON-parseable value as a nested object. Superset
+                # replaces the stored encrypted_extra with this document.
+                "masked_encrypted_extra": json.dumps(
+                    {
+                        "credentials_info": {"private_key": private_key},
+                        "parameters": {"service_name": "prod"},
+                    }
+                ),
                 "ssh_tunnel": {
                     "server": "bastion.example.com",
                     "port": "22",
@@ -566,7 +583,9 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "DB_PASSWORD": "p@ss",
             "SSH_TUNNEL": json.dumps({"server": "bastion.example.com", "port": "22"}),
             "SSH_TUNNEL_PASSWORD": "tunnelpw",
-            "ENCRYPTED_EXTRA_1": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_1": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_3": "12345",
         }
         settings = {
             "kind": "database",
@@ -574,7 +593,10 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "name": "analytics",
             "engine": "postgresql+psycopg2",
             "allow_dml": "true",
-            "encrypted_extra_path_1": "$.parameters",
+            "superset_version": "6.1.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
+            "encrypted_extra_path_3": "$.numeric",
         }
         out, _ = self.run_runner(settings, env)
 
@@ -590,9 +612,19 @@ class SupersetImportRunnerTest(unittest.TestCase):
         )
         self.assertEqual(json.loads(fields["ssh_tunnel_private_keys"]), {})
         self.assertEqual(json.loads(fields["ssh_tunnel_private_key_passwords"]), {})
+        # Only values that did NOT coerce to a JSON object or array ride in
+        # the secrets form field: the PEM (unparseable) and the numeric
+        # string (scalar parse -- it stays the original raw string instead
+        # of becoming a number); the object blob is placed inline in the
+        # bundle document.
         self.assertEqual(
             json.loads(fields["encrypted_extra_secrets"]),
-            {"databases/%s.yaml" % DATABASE_UUID: {"$.parameters": '{"service_name":"prod"}'}},
+            {
+                "databases/%s.yaml" % DATABASE_UUID: {
+                    "$.credentials_info.private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+                    "$.numeric": "12345",
+                }
+            },
         )
 
         bundle = imported["bundle"]
@@ -614,11 +646,221 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 "extra": {},
                 "ssh_tunnel": {"server": "bastion.example.com", "port": "22"},
                 "allow_dml": True,
-                "masked_encrypted_extra": json.dumps({"$.parameters": "**********"}),
+                # The masked document is NESTED: the PEM and scalar-parseable
+                # leaves are PASSWORD_MASK (injected server-side from the
+                # secrets form field), the object blob rides inline whole.
+                "masked_encrypted_extra": json.dumps(
+                    {
+                        "credentials_info": {
+                            "private_key": superset_import_runner.PASSWORD_MASK
+                        },
+                        "parameters": {"service_name": "prod"},
+                        "numeric": superset_import_runner.PASSWORD_MASK,
+                    }
+                ),
             },
         )
         self.assertNotIn("p@ss", asset["sqlalchemy_uri"])
+        self.assertNotIn("encrypted_extra", asset)
         self.assertIn("database imported: " + DATABASE_UUID, out)
+
+    def test_database_create_pre_61_sends_plaintext_encrypted_extra(self):
+        # Superset 6.0's import schema accepts only plaintext encrypted_extra:
+        # no masked_encrypted_extra in the bundle and no non-empty secrets
+        # form field (6.0 ignores unknown form fields anyway).
+        self.set_fixture(
+            database_list=[
+                {"count": 0, "result": []},
+                {"count": 1, "result": [{"id": DATABASE_ID, "uuid": DATABASE_UUID}]},
+            ],
+        )
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "DB_PORT": "5432",
+            "DB_NAME": "superset",
+            "DB_USERNAME": "svc_acc",
+            "DB_PASSWORD": "p@ss",
+            "ENCRYPTED_EXTRA_1": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "engine": "postgresql+psycopg2",
+            "superset_version": "6.0.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        imported = self.only_multipart()
+        fields = imported["fields"]
+        self.assertEqual(
+            json.loads(fields["encrypted_extra_secrets"]),
+            {"databases/%s.yaml" % DATABASE_UUID: {}},
+        )
+        asset = json.loads(imported["bundle"]["import/databases/%s.yaml" % DATABASE_UUID])
+        self.assertNotIn("masked_encrypted_extra", asset)
+        self.assertEqual(
+            json.loads(asset["encrypted_extra"]),
+            {
+                "credentials_info": {"private_key": "-----BEGIN OPENSSH PRIVATE KEY-----"},
+                "parameters": {"service_name": "prod"},
+            },
+        )
+        self.assertIn("database imported: " + DATABASE_UUID, out)
+
+    def test_database_update_root_path_merges_object_value(self):
+        # A root "$" path seeds the document base with its parsed JSON object;
+        # a later entry grafts onto it. The parsed object rides inline
+        # unmasked in both documents; only unparseable values get masked.
+        # No superset_version is set: a missing version assumes 6.1+ (the
+        # masked path). Entries are deliberately listed out of index order to
+        # pin the deterministic index-ordered build via the serialized key
+        # order.
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "DB_PORT": "5432",
+            "DB_NAME": "superset",
+            "DB_USERNAME": "svc_acc",
+            "DB_PASSWORD": "p@ss",
+            "ENCRYPTED_EXTRA_2": "topsecret",
+            "ENCRYPTED_EXTRA_1": '{"credentials_info": {"private_key": "pem-data"}}',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "engine": "postgresql+psycopg2",
+            "encrypted_extra_path_1": "$",
+            "encrypted_extra_path_2": "$.credentials_info.password",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        body = self.single("PUT", "/api/v1/database/%d" % DATABASE_ID)["json"]
+        self.assertEqual(
+            body["masked_encrypted_extra"],
+            json.dumps({"credentials_info": {"private_key": "pem-data", "password": "topsecret"}}),
+        )
+        self.assertNotIn("encrypted_extra", body)
+        self.assertIn("database updated: " + DATABASE_UUID, out)
+
+    def test_database_update_bracket_paths_and_scalar_strings_stay_strings(self):
+        # Bracket segments: quoted content is a string key (even all digits),
+        # all-digit content is a list index. Only JSON objects and arrays
+        # coerce to structured values: a scalar-parseable value ("12345")
+        # stays the ORIGINAL raw string leaf (str(parsed) would be lossy:
+        # True -> "True", 1.50 -> "1.5", quotes dropped), while an array
+        # blob lands as a real JSON array.
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "ENCRYPTED_EXTRA_1": "not-json",
+            "ENCRYPTED_EXTRA_2": "12345",
+            "ENCRYPTED_EXTRA_3": "digit-key",
+            "ENCRYPTED_EXTRA_4": '["a","b"]',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "encrypted_extra_path_1": '$.a["b"]',
+            "encrypted_extra_path_2": "$.list[0]",
+            "encrypted_extra_path_3": '$.digits["1"]',
+            "encrypted_extra_path_4": "$.array",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        body = self.single("PUT", "/api/v1/database/%d" % DATABASE_ID)["json"]
+        self.assertEqual(
+            json.loads(body["masked_encrypted_extra"]),
+            {
+                "a": {"b": "not-json"},
+                "list": ["12345"],
+                "digits": {"1": "digit-key"},
+                "array": ["a", "b"],
+            },
+        )
+        self.assertIn("database updated: " + DATABASE_UUID, out)
+
+    def test_coerce_secret_value_only_containers_coerce(self):
+        # Only JSON objects and arrays count as structured: dict/list values
+        # are returned parsed with parsed_as_json=True; parse failures AND
+        # scalar parses (number, bool, null, bare JSON string) fall back to
+        # the ORIGINAL raw string, because str(parsed) would be lossy
+        # ("true" -> "True", 1.50 -> "1.5", quotes dropped).
+        cases = [
+            ('{"service_name": "prod"}', {"service_name": "prod"}, True),
+            ('["a", "b"]', ["a", "b"], True),
+            ("12345", "12345", False),
+            ("1.50", "1.50", False),
+            ("true", "true", False),
+            ("null", "null", False),
+            ('"quoted string"', '"quoted string"', False),
+            ("not-json", "not-json", False),
+        ]
+        for raw, coerced, parsed_as_json in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    superset_import_runner.coerce_secret_value(raw),
+                    (coerced, parsed_as_json),
+                )
+
+    def test_database_encrypted_extra_configuration_errors(self):
+        # Invalid encryptedExtraFrom configuration is terminal for the
+        # current checksum: it surfaces as config_error (the no-retry
+        # category) and the documents are built before any HTTP traffic, so
+        # not even the login request happens.
+        base_settings = {"kind": "database", "uuid": DATABASE_UUID, "name": "analytics"}
+        cases = [
+            (
+                "conflicting paths",
+                {"ENCRYPTED_EXTRA_1": "leaf", "ENCRYPTED_EXTRA_2": "deep"},
+                {"encrypted_extra_path_1": "$.a", "encrypted_extra_path_2": "$.a.b"},
+            ),
+            (
+                "duplicate path",
+                {"ENCRYPTED_EXTRA_1": "one", "ENCRYPTED_EXTRA_2": "two"},
+                {"encrypted_extra_path_1": "$.a", "encrypted_extra_path_2": "$.a"},
+            ),
+            (
+                "leaf overwrite",
+                {"ENCRYPTED_EXTRA_1": '{"a": {"b": 1}}', "ENCRYPTED_EXTRA_2": "leaf"},
+                {"encrypted_extra_path_1": "$.a.b", "encrypted_extra_path_2": "$.a"},
+            ),
+            (
+                "list index out of range",
+                {"ENCRYPTED_EXTRA_1": "value"},
+                {"encrypted_extra_path_1": "$.a[2]"},
+            ),
+            (
+                "missing path setting",
+                {"ENCRYPTED_EXTRA_3": "value"},
+                {},
+            ),
+            (
+                "invalid JSONPath",
+                {"ENCRYPTED_EXTRA_1": "value"},
+                {"encrypted_extra_path_1": "a.b"},
+            ),
+            (
+                "root value is not a JSON object",
+                {"ENCRYPTED_EXTRA_1": "scalar"},
+                {"encrypted_extra_path_1": "$"},
+            ),
+        ]
+        for description, env, extra_settings in cases:
+            with self.subTest(description=description):
+                settings = dict(base_settings)
+                settings.update(extra_settings)
+                failure = self.run_runner_failure(settings, env)
+
+                self.assertEqual(failure.category, "config_error")
+                self.assertEqual(failure.status, 400)
+                self.assertEqual(
+                    superset_import_runner.classify_failure(failure), "config_error"
+                )
+                self.assertEqual(self.requests, [])
 
     def test_database_create_identity_collision_detected_by_re_resolve(self):
         # Both lookups come up empty: the pre-import check and the
@@ -674,7 +916,8 @@ class SupersetImportRunnerTest(unittest.TestCase):
     def test_classify_failure(self):
         # 4xx responses are user-side configuration errors (retrying cannot
         # fix them) except the transient 408/429; everything else keeps its
-        # own category.
+        # own category, including an explicit config_error raised for invalid
+        # encryptedExtraFrom configuration.
         cases = [
             (("http_error", 404), "config_error"),
             (("http_error", 401), "config_error"),
@@ -682,6 +925,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
             (("http_error", 408), "http_error"),
             (("http_error", 429), "http_error"),
             (("http_error", 500), "http_error"),
+            (("config_error", 400), "config_error"),
             (("connection_error", "unknown"), "connection_error"),
             (("identity_collision", 404), "identity_collision"),
         ]
