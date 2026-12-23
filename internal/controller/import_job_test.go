@@ -39,9 +39,6 @@ import (
 func TestStableImportNames(t *testing.T) {
 	db := importTestDatabase()
 
-	if stableImportJobName(db, "Database") != stableImportJobName(db, "Database") {
-		t.Error("job name must be deterministic")
-	}
 	if stableImportJobName(db, "Database") == stableImportJobName(db, "Dataset") {
 		t.Error("job name must differ by kind")
 	}

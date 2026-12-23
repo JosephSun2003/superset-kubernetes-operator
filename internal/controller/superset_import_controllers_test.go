@@ -127,14 +127,14 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("persists a UUID before creating any Job", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		db := databaseFixture()
 		db.Status.UUID = nil
 		r, c := newReconciler(t, parent, svc, db)
 
 		res, err := r.Reconcile(ctx, req)
-		if err != nil || !res.Requeue {
-			t.Fatalf("Reconcile = (%+v, %v), want Requeue", res, err)
+		if err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile = (%+v, %v), want requeue after %s", res, err, importRequeueInterval)
 		}
 		if got := get(t, c); got.Status.UUID == nil || *got.Status.UUID == "" {
 			t.Error("UUID should be persisted")
@@ -146,7 +146,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("creates the Job, then marks Available on success", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, databaseFixture())
 
 		res, err := r.Reconcile(ctx, req)
@@ -196,7 +196,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("counts a failed Job once and deletes it for retry", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, databaseFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -219,7 +219,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("does not retry a client configuration error", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, databaseFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -267,7 +267,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("does not retry an identity collision", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, databaseFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -290,7 +290,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("retries failures without a no-retry classification", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, databaseFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -313,7 +313,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("stops after retries are exhausted", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		db := databaseFixture()
 		db.Status.RetryCount = maxImportRetries
 		r, c := newReconciler(t, parent, svc, db)
@@ -329,7 +329,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("reports an invalid spec", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		db := databaseFixture()
 		db.Spec.URIFrom = nil
 		r, c := newReconciler(t, parent, svc, db)
@@ -341,7 +341,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("detects a conflicting display name", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		other := databaseFixture()
 		other.Name = "other-db"
 		other.Status.UUID = new("other-uuid")
@@ -354,7 +354,7 @@ func TestSupersetDatabaseReconcile(t *testing.T) {
 	})
 
 	t.Run("ignores deleting resources", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		now := metav1.Now()
 		db := databaseFixture()
 		db.DeletionTimestamp = &now
@@ -558,7 +558,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 		}
 		for name, tc := range cases {
 			t.Run(name, func(t *testing.T) {
-				parent, svc := importTestParent("parent")
+				parent, svc := importTestParent()
 				objs := []client.Object{parent, svc, datasetFixture()}
 				if tc.database != nil {
 					objs = append(objs, tc.database())
@@ -574,13 +574,13 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("persists a UUID before creating any Job", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		ds := datasetFixture()
 		ds.Status.UUID = nil
 		r, c := newReconciler(t, parent, svc, readyDatabase(), ds)
 		res, err := r.Reconcile(ctx, req)
-		if err != nil || !res.Requeue {
-			t.Fatalf("Reconcile = (%+v, %v), want Requeue", res, err)
+		if err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile = (%+v, %v), want requeue after %s", res, err, importRequeueInterval)
 		}
 		if got := get(t, c); got.Status.UUID == nil || *got.Status.UUID == "" {
 			t.Error("UUID should be persisted")
@@ -588,7 +588,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("creates the Job, then marks Available on success", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
 
 		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
@@ -608,7 +608,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("records a failed Job and retries", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -630,7 +630,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("does not retry a client configuration error", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -678,7 +678,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("does not retry an identity collision", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -701,7 +701,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("retries failures without a no-retry classification", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
@@ -724,7 +724,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("stops after retries are exhausted", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		ds := datasetFixture()
 		ds.Status.RetryCount = maxImportRetries
 		r, c := newReconciler(t, parent, svc, readyDatabase(), ds)
@@ -735,7 +735,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("reports an invalid spec", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		ds := datasetFixture()
 		ds.Spec.TableName = ""
 		r, c := newReconciler(t, parent, svc, readyDatabase(), ds)
@@ -746,7 +746,7 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 	})
 
 	t.Run("detects a conflicting table name", func(t *testing.T) {
-		parent, svc := importTestParent("parent")
+		parent, svc := importTestParent()
 		other := datasetFixture()
 		other.Name = "other-ds"
 		other.Status.UUID = new("other-uuid")

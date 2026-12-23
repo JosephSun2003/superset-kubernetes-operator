@@ -34,11 +34,12 @@ import (
 	"github.com/apache/superset-kubernetes-operator/internal/common"
 )
 
-// importTestParent returns a fully reconciled Superset (Available and
-// LifecycleComplete at the current generation) and its web-server Service.
-func importTestParent(name string) (*supersetv1alpha1.Superset, *corev1.Service) {
+// importTestParent returns a fully reconciled Superset named "parent"
+// (Available and LifecycleComplete at the current generation) and its
+// web-server Service.
+func importTestParent() (*supersetv1alpha1.Superset, *corev1.Service) {
 	parent := &supersetv1alpha1.Superset{
-		Name: name, Namespace: "default", Generation: 1,
+		Name: "parent", Namespace: "default", Generation: 1,
 		Spec: minimalSupersetSpec(),
 		Status: supersetv1alpha1.SupersetStatus{
 			ObservedGeneration: 1,
@@ -207,7 +208,7 @@ func TestCheckParentReady(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := testScheme(t)
-			parent, svc := importTestParent("parent")
+			parent, svc := importTestParent()
 			if tc.mutate != nil {
 				tc.mutate(parent)
 			}
