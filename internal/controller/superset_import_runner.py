@@ -252,15 +252,21 @@ def parse_encrypted_extra_path(path):
 def coerce_secret_value(value):
     """Coerce a raw secret value into its document form.
 
-    A value that parses as JSON (object, array, number, bool, null) is placed
-    whole and untouched; everything else -- a PEM key, a password -- stays
-    the raw string. Returns ``(coerced, parsed_as_json)`` so callers can
-    decide between inline placement and masked injection.
+    Only JSON objects and arrays count as structured: a value that parses to
+    a dict or list is placed whole and untouched; everything else -- a PEM
+    key, a password, or a value that parses to a JSON scalar -- stays the
+    ORIGINAL raw string. Scalars revert deliberately: str() of the parsed
+    value would be lossy ("true" -> "True", 1.50 -> "1.5", quotes dropped).
+    Returns ``(coerced, parsed_as_json)`` so callers can decide between
+    inline placement and masked injection.
     """
     try:
-        return json.loads(value), True
+        parsed = json.loads(value)
     except ValueError:
         return value, False
+    if isinstance(parsed, (dict, list)):
+        return parsed, True
+    return value, False
 
 
 def set_encrypted_extra_value(document, segments, value, path):
@@ -565,7 +571,8 @@ def run():
         # paired with encrypted_extra_path_<n> settings. They are merged into
         # ONE nested document, processed in index order so the build is
         # deterministic regardless of environment iteration order. Values
-        # that parse as JSON are placed whole; anything else is a raw string.
+        # that parse as JSON objects or arrays are placed whole; everything
+        # else keeps its original raw string.
         entries = []
         for key, value in os.environ.items():
             if key.startswith("ENCRYPTED_EXTRA_") and key.rsplit("_", 1)[-1].isdigit():

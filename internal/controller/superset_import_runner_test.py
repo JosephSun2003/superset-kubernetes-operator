@@ -585,6 +585,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "SSH_TUNNEL_PASSWORD": "tunnelpw",
             "ENCRYPTED_EXTRA_1": "-----BEGIN OPENSSH PRIVATE KEY-----",
             "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_3": "12345",
         }
         settings = {
             "kind": "database",
@@ -595,6 +596,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "superset_version": "6.1.0",
             "encrypted_extra_path_1": "$.credentials_info.private_key",
             "encrypted_extra_path_2": "$.parameters",
+            "encrypted_extra_path_3": "$.numeric",
         }
         out, _ = self.run_runner(settings, env)
 
@@ -610,13 +612,17 @@ class SupersetImportRunnerTest(unittest.TestCase):
         )
         self.assertEqual(json.loads(fields["ssh_tunnel_private_keys"]), {})
         self.assertEqual(json.loads(fields["ssh_tunnel_private_key_passwords"]), {})
-        # Only the value that did NOT parse as JSON rides in the secrets form
-        # field; the parseable one is placed inline in the bundle document.
+        # Only values that did NOT coerce to a JSON object or array ride in
+        # the secrets form field: the PEM (unparseable) and the numeric
+        # string (scalar parse -- it stays the original raw string instead
+        # of becoming a number); the object blob is placed inline in the
+        # bundle document.
         self.assertEqual(
             json.loads(fields["encrypted_extra_secrets"]),
             {
                 "databases/%s.yaml" % DATABASE_UUID: {
                     "$.credentials_info.private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+                    "$.numeric": "12345",
                 }
             },
         )
@@ -640,15 +646,16 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 "extra": {},
                 "ssh_tunnel": {"server": "bastion.example.com", "port": "22"},
                 "allow_dml": True,
-                # The masked document is NESTED: the unparseable PEM leaf is
-                # PASSWORD_MASK (injected server-side from the secrets form
-                # field), the parseable value rides inline whole.
+                # The masked document is NESTED: the PEM and scalar-parseable
+                # leaves are PASSWORD_MASK (injected server-side from the
+                # secrets form field), the object blob rides inline whole.
                 "masked_encrypted_extra": json.dumps(
                     {
                         "credentials_info": {
                             "private_key": superset_import_runner.PASSWORD_MASK
                         },
                         "parameters": {"service_name": "prod"},
+                        "numeric": superset_import_runner.PASSWORD_MASK,
                     }
                 ),
             },
@@ -739,15 +746,19 @@ class SupersetImportRunnerTest(unittest.TestCase):
         self.assertNotIn("encrypted_extra", body)
         self.assertIn("database updated: " + DATABASE_UUID, out)
 
-    def test_database_update_bracket_paths_and_numeric_coercion(self):
+    def test_database_update_bracket_paths_and_scalar_strings_stay_strings(self):
         # Bracket segments: quoted content is a string key (even all digits),
-        # all-digit content is a list index. A numeric secret ("12345") is
-        # coerced to the number 12345 and rides inline in the PUT body.
+        # all-digit content is a list index. Only JSON objects and arrays
+        # coerce to structured values: a scalar-parseable value ("12345")
+        # stays the ORIGINAL raw string leaf (str(parsed) would be lossy:
+        # True -> "True", 1.50 -> "1.5", quotes dropped), while an array
+        # blob lands as a real JSON array.
         env = {
             "DB_HOST": "postgres.default.svc",
             "ENCRYPTED_EXTRA_1": "not-json",
             "ENCRYPTED_EXTRA_2": "12345",
             "ENCRYPTED_EXTRA_3": "digit-key",
+            "ENCRYPTED_EXTRA_4": '["a","b"]',
         }
         settings = {
             "kind": "database",
@@ -756,15 +767,44 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "encrypted_extra_path_1": '$.a["b"]',
             "encrypted_extra_path_2": "$.list[0]",
             "encrypted_extra_path_3": '$.digits["1"]',
+            "encrypted_extra_path_4": "$.array",
         }
         out, _ = self.run_runner(settings, env)
 
         body = self.single("PUT", "/api/v1/database/%d" % DATABASE_ID)["json"]
         self.assertEqual(
             json.loads(body["masked_encrypted_extra"]),
-            {"a": {"b": "not-json"}, "list": [12345], "digits": {"1": "digit-key"}},
+            {
+                "a": {"b": "not-json"},
+                "list": ["12345"],
+                "digits": {"1": "digit-key"},
+                "array": ["a", "b"],
+            },
         )
         self.assertIn("database updated: " + DATABASE_UUID, out)
+
+    def test_coerce_secret_value_only_containers_coerce(self):
+        # Only JSON objects and arrays count as structured: dict/list values
+        # are returned parsed with parsed_as_json=True; parse failures AND
+        # scalar parses (number, bool, null, bare JSON string) fall back to
+        # the ORIGINAL raw string, because str(parsed) would be lossy
+        # ("true" -> "True", 1.50 -> "1.5", quotes dropped).
+        cases = [
+            ('{"service_name": "prod"}', {"service_name": "prod"}, True),
+            ('["a", "b"]', ["a", "b"], True),
+            ("12345", "12345", False),
+            ("1.50", "1.50", False),
+            ("true", "true", False),
+            ("null", "null", False),
+            ('"quoted string"', '"quoted string"', False),
+            ("not-json", "not-json", False),
+        ]
+        for raw, coerced, parsed_as_json in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    superset_import_runner.coerce_secret_value(raw),
+                    (coerced, parsed_as_json),
+                )
 
     def test_database_encrypted_extra_configuration_errors(self):
         # Invalid encryptedExtraFrom configuration is terminal for the

@@ -1243,7 +1243,7 @@ The API login and database credentials are Secret references. `SupersetDatabase`
 
 `SupersetDataset` is a specific child CR that inherits elements of `SupersetDatabase`. Specifically, `SupersetDataset` is the CR representing a specific query within a larger database. As such, `SupersetDataset` possesses the elements of `SupersetDatabase` as an attribute with greater specification of the query within said `SupersetDatabase`.
 
-Changing Secret data behind an unchanged selector does not trigger an import. After rotating a database credential, change `spec.trigger` to a new opaque value to re-import the database with the updated Secret contents. The trigger is included in the database import checksum; Secret values remain unread by the operator. Secrets are injected via a nested JSONPath injection with JSON-parse coercion to determine which type of information is stored.
+Changing Secret data behind an unchanged selector does not trigger an import. After rotating a database credential, change `spec.trigger` to a new opaque value to re-import the database with the updated Secret contents. The trigger is included in the database import checksum; Secret values remain unread by the operator. Secrets are injected via a nested JSONPath injection with JSON-parse coercion to determine which type of information is stored. End type will usually be a JSON Object / array if possible, otherwise original string in all other cases.
 
 > NOTE: `PUT` replaces fields not covered by `encryptedExtraFrom`
 
