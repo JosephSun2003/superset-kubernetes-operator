@@ -98,6 +98,8 @@ spec:
               tableName:
                 minLength: 1
                 type: string
+              trigger:
+                type: string
             required:
             - apiAuth
             - databaseRef

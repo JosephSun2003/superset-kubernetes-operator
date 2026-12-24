@@ -607,6 +607,51 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 		requireAvailable(t, get(t, c).Status.Conditions, metav1.ConditionTrue, "Imported")
 	})
 
+	t.Run("trigger change requests another import", func(t *testing.T) {
+		parent, svc := importTestParent("parent")
+		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
+
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile = (%+v, %v)", res, err)
+		}
+		finishImportJob(t, c, types.NamespacedName{Namespace: "default", Name: get(t, c).Status.JobName}, batchv1.JobComplete)
+		if res, err := r.Reconcile(ctx, req); err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("Reconcile after success = (%+v, %v)", res, err)
+		}
+		requireAvailable(t, get(t, c).Status.Conditions, metav1.ConditionTrue, "Imported")
+
+		// An already-imported, unchanged dataset does not create new work.
+		if res, err := r.Reconcile(ctx, req); err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("steady-state Reconcile = (%+v, %v)", res, err)
+		}
+		requireAvailable(t, get(t, c).Status.Conditions, metav1.ConditionTrue, "Imported")
+
+		// Rotating a referenced Secret and advancing trigger requests another
+		// import. The stable-named Job carries the new checksum only because
+		// ensureImportJob deleted and recreated it, so a matching annotation
+		// on a changed checksum proves the old Job was replaced.
+		before := get(t, c).Status.Checksum
+		rotated := get(t, c)
+		rotated.Spec.Trigger = new("credential-rotation-1")
+		if err := c.Update(ctx, rotated); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile after trigger change = (%+v, %v)", res, err)
+		}
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile to create rotated import = (%+v, %v)", res, err)
+		}
+		after := get(t, c)
+		job := &batchv1.Job{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: after.Status.JobName}, job); err != nil {
+			t.Fatal(err)
+		}
+		if after.Status.Checksum == before || job.Annotations["superset.apache.org/import-checksum"] != after.Status.Checksum {
+			t.Fatalf("trigger did not create a new import checksum: before %q, status %q, Job %q", before, after.Status.Checksum, job.Annotations["superset.apache.org/import-checksum"])
+		}
+	})
+
 	t.Run("records a failed Job and retries", func(t *testing.T) {
 		parent, svc := importTestParent("parent")
 		r, c := newReconciler(t, parent, svc, readyDatabase(), datasetFixture())
@@ -675,6 +720,57 @@ func TestSupersetDatasetReconcile(t *testing.T) {
 			t.Errorf("no Job should be recreated, got %d (err %v)", len(jobs.Items), err)
 		}
 		requireAvailable(t, get(t, c).Status.Conditions, metav1.ConditionFalse, "UnableToAccess")
+	})
+
+	t.Run("trigger change bypasses the no-retry guard", func(t *testing.T) {
+		parent, svc := importTestParent("parent")
+		ds := datasetFixture()
+		ds.Status.RetryCount = 1
+		r, c := newReconciler(t, parent, svc, readyDatabase(), ds)
+
+		// Pin the no-retry state the same way the config_error test does: a
+		// failed Job classified as a client error is kept for inspection with
+		// the failing checksum recorded in the status, and the retry counter
+		// is not consumed.
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		jobKey := types.NamespacedName{Namespace: "default", Name: get(t, c).Status.JobName}
+		failImportJobWithTerminationMessage(t, c, jobKey, `{"category":"config_error","status":404}`)
+		if res, err := r.Reconcile(ctx, req); err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("Reconcile = (%+v, %v), want empty result without requeue", res, err)
+		}
+		pinned := get(t, c)
+		requireAvailable(t, pinned.Status.Conditions, metav1.ConditionFalse, "UnableToAccess")
+		if pinned.Status.RetryCount != 1 {
+			t.Fatalf("retryCount = %d, want 1 while pinned", pinned.Status.RetryCount)
+		}
+
+		// Bumping the trigger changes the checksum, which bypasses the
+		// no-retry guard, resets the retry counter, and creates a new import
+		// Job despite the pinned client-error condition.
+		before := pinned.Status.Checksum
+		pinned.Spec.Trigger = new("credential-rotation-1")
+		if err := c.Update(ctx, pinned); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile after trigger change = (%+v, %v)", res, err)
+		}
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != importRequeueInterval {
+			t.Fatalf("Reconcile to create retried import = (%+v, %v)", res, err)
+		}
+		after := get(t, c)
+		job := &batchv1.Job{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: after.Status.JobName}, job); err != nil {
+			t.Fatal(err)
+		}
+		if after.Status.Checksum == before || job.Annotations["superset.apache.org/import-checksum"] != after.Status.Checksum {
+			t.Fatalf("trigger change did not create a new import Job: before %q, status %q, Job %q", before, after.Status.Checksum, job.Annotations["superset.apache.org/import-checksum"])
+		}
+		if after.Status.RetryCount != 0 {
+			t.Errorf("retryCount = %d, want 0 after the checksum change", after.Status.RetryCount)
+		}
 	})
 
 	t.Run("does not retry an identity collision", func(t *testing.T) {

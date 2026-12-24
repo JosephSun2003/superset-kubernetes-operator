@@ -19,12 +19,12 @@
 """In-process unit tests for the stdlib-only Superset asset import runner.
 
 A stub HTTP server implements the slice of the Superset REST API the runner
-touches (login, CSRF, database lookup, dataset probe/update/refresh, asset
-import) with fixture-driven responses. Every request is recorded with its
-JSON or multipart body parsed, so tests assert on exact payloads: the
-PUT-first update bodies, the sparse import bundles, credential masking, and
-the best-effort dataset refresh. The failure classifier and the
-termination-message writer are exercised directly.
+touches (login, CSRF, database lookup, dataset list lookup, dataset
+probe/update/refresh, asset import) with fixture-driven responses. Every
+request is recorded with its JSON or multipart body parsed, so tests assert
+on exact payloads: the PUT-first update bodies, the sparse import bundles,
+credential masking, and the best-effort dataset refresh. The failure
+classifier and the termination-message writer are exercised directly.
 """
 
 import contextlib
@@ -168,6 +168,13 @@ class StubSupersetHandler(BaseHTTPRequestHandler):
             if isinstance(listing, list):
                 listing = listing.pop(0) if len(listing) > 1 else listing[0]
             self._respond(200, listing)
+        elif self.command == "GET" and path == "/api/v1/dataset/":
+            # List responses (uuid resolution, identity pre-flight, and the
+            # post-import re-probe) are consumed in order; the last one
+            # repeats (same convention as dataset_probes and database_list).
+            listings = fixture["dataset_list"]
+            listing = listings.pop(0) if len(listings) > 1 else listings[0]
+            self._respond(listing["status"], listing.get("body", {}))
         elif self.command == "GET" and path.startswith("/api/v1/dataset/"):
             # Probe responses are consumed in order; the last one repeats.
             probes = fixture["dataset_probes"]
@@ -224,6 +231,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
         """Install per-test stub responses; defaults describe a successful dataset update."""
         fixture = {
             "database_list": {"count": 1, "result": [{"id": DATABASE_ID, "uuid": DATABASE_UUID}]},
+            "dataset_list": [{"status": 200, "body": {"count": 0, "result": []}}],
             "dataset_probes": [
                 {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": [{"column_name": "id"}]}}}
             ],
@@ -285,6 +293,12 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 {"status": 404, "body": {"message": "Dataset not found"}},
                 {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
             ],
+            dataset_list=[
+                # uuid disambiguation, identity pre-flight, post-import re-probe.
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
         )
         settings = {
             "kind": "dataset",
@@ -309,9 +323,25 @@ class SupersetImportRunnerTest(unittest.TestCase):
         lookup = self.single("GET", "/api/v1/database/")
         self.assertIn("value:'%s'" % DATABASE_UUID, urllib.parse.unquote(lookup["query"]))
 
-        # One probe before the import (404), the collision re-probe after it,
-        # and the refresh probe inside maybe_refresh_dataset.
-        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/" + DATASET_UUID)), 3)
+        # 6.0-style resolution: the UUID-keyed item GET 404s (6.0 routes the
+        # item as /<int:pk>), so existence falls to the list endpoint -- a
+        # uuid-filtered disambiguation before the import, the
+        # table_name-filtered identity pre-flight, and a uuid-filtered
+        # re-probe after it. The resolved dataset is then probed on the
+        # int-route item GET (served by every version) for the refresh.
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/" + DATASET_UUID)), 1)
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID)), 1)
+        lists = self.all_requests("GET", "/api/v1/dataset/")
+        self.assertEqual(len(lists), 3)
+        uuid_filter = "(filters:!((col:uuid,opr:eq,value:'%s')))" % DATASET_UUID
+        self.assertTrue(lists[0]["query"].startswith("q="), lists[0]["query"])
+        self.assertEqual(urllib.parse.unquote(lists[0]["query"][2:]), uuid_filter)
+        self.assertEqual(
+            urllib.parse.unquote(lists[1]["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')))",
+        )
+        self.assertTrue(lists[2]["query"].startswith("q="), lists[2]["query"])
+        self.assertEqual(urllib.parse.unquote(lists[2]["query"][2:]), uuid_filter)
 
         imported = self.only_multipart()
         self.assert_authorized(imported)
@@ -427,10 +457,333 @@ class SupersetImportRunnerTest(unittest.TestCase):
 
     def test_dataset_create_re_probe_failure_raises_http_error(self):
         self.set_fixture(
-            dataset_probes=[
-                {"status": 404, "body": {"message": "Dataset not found"}},
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
                 {"status": 500, "body": {"message": "boom"}},
             ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        # The import answered 200, but the post-import re-probe (now a list
+        # lookup) failed transiently: that must surface as http_error and be
+        # retried, NOT be misreported as an identity_collision.
+        self.assertEqual(failure.category, "http_error")
+        self.assertEqual(failure.status, 500)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_create_identity_collision_detected_by_re_probe(self):
+        # Every list lookup comes up empty: the uuid disambiguation and the
+        # identity pre-flight before the import, and the re-probe after it.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        # The import answered 200, but the post-import re-probe (list uuid
+        # filter) finds nothing: a foreign dataset with the same (database,
+        # catalog, schema, table) identity that the pre-flight could not see
+        # absorbed the import unchanged, so our UUID was never created.
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/")), 3)
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_update_60_resolves_uuid_via_list_and_int_route(self):
+        # Superset 6.0 routes the dataset item GET as /<int:pk>, so the
+        # UUID-keyed probe 404s even though the dataset exists. The uuid is
+        # resolved through the list endpoint and the dataset is then probed
+        # (and PUT) via the int route, which every version serves.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {
+                    "status": 200,
+                    "body": {
+                        "id": DATASET_ID,
+                        "result": {"columns": [{"column_name": "id"}], "always_filter_main_dttm": True},
+                    },
+                },
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "sql": "SELECT id FROM events",
+            "schema": "public",
+        }
+        out, _ = self.run_runner(settings)
+
+        lists = self.all_requests("GET", "/api/v1/dataset/")
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(
+            urllib.parse.unquote(lists[0]["query"][2:]),
+            "(filters:!((col:uuid,opr:eq,value:'%s')))" % DATASET_UUID,
+        )
+        # The int-route item GET resolved the dataset (no import POST was
+        # ever needed) and the PUT went to the same int route. Two int-route
+        # GETs are expected: the payload fetch feeding the PUT body, and
+        # maybe_refresh_dataset's post-PUT columns check (columns populated,
+        # so no refresh PUT follows).
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID)), 2)
+        self.assertEqual(self.import_posts(), [])
+        put = self.single("PUT", "/api/v1/dataset/%d" % DATASET_ID)
+        self.assert_authorized(put)
+        self.assertEqual(
+            put["json"],
+            {
+                "table_name": "events",
+                "database_id": DATABASE_ID,
+                "sql": "SELECT id FROM events",
+                "schema": "public",
+                "always_filter_main_dttm": True,
+            },
+        )
+        for absent in ("uuid", "columns", "metrics", "editors"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, put["json"])
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+        self.assertIn("dataset updated: " + DATASET_UUID, out)
+
+    def test_dataset_create_preflight_refuses_foreign_identity(self):
+        # The pre-flight runs before any mutation: a foreign dataset claiming
+        # the same (database, catalog, schema, table) identity -- same
+        # table_name and database, different uuid -- is refused without
+        # importing (on 6.0 the import hardcodes overwrite=True and would
+        # rebind the foreign dataset's uuid, wiping its columns/metrics).
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "public",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "schema": "public",
+        }
+        failure = self.run_runner_failure(settings)
+
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        # The refusal happens BEFORE the import: no bundle was ever posted.
+        self.assertEqual(self.import_posts(), [])
+        # The pre-flight narrowed by table_name AND schema (both set in the
+        # spec); the database is matched client-side via the nested row.
+        preflight = self.all_requests("GET", "/api/v1/dataset/")[1]
+        self.assertEqual(
+            urllib.parse.unquote(preflight["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')"
+            "(col:schema,opr:eq,value:'public')))",
+        )
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_create_preflight_unset_schema_matches_any(self):
+        # Superset's import identity matcher drops keys the spec leaves
+        # unset, so a spec without a schema collides with a foreign dataset
+        # whose schema is set to anything -- the pre-flight mirrors that by
+        # skipping the schema check when the spec omits it.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "public",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(self.import_posts(), [])
+        # No schema filter is sent when the spec omits the schema.
+        preflight = self.all_requests("GET", "/api/v1/dataset/")[1]
+        self.assertEqual(
+            urllib.parse.unquote(preflight["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')))",
+        )
+
+    def test_dataset_create_preflight_schema_mismatch_proceeds_to_import(self):
+        # A foreign dataset whose schema differs is NOT an identity match:
+        # the pre-flight lets the import through and it creates our dataset.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "staging",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "schema": "public",
+        }
+        out, _ = self.run_runner(settings)
+
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_uuid_lookup_failure_warns_and_imports(self):
+        # A failing uuid disambiguation is a warning, not fatal: the runner
+        # treats the dataset as unresolved and proceeds to the create path,
+        # where the import POST is authoritative.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 500, "body": {"message": "boom"}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        out, err = self.run_runner(settings)
+
+        self.assertIn("dataset uuid lookup failed: HTTP 500", err)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_create_preflight_failure_warns_and_imports(self):
+        # The identity pre-flight is a best-effort guard: an unresolvable
+        # query is a warning and the import proceeds (on 6.1+ the import
+        # itself then returns a foreign asset unchanged and the re-probe
+        # reports identity_collision).
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 500, "body": {"message": "boom"}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        out, err = self.run_runner(settings)
+
+        self.assertIn("dataset identity pre-flight failed: HTTP 500", err)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_uuid_lookup_never_mistakes_foreign_rows(self):
+        # A server that cannot filter datasets by uuid (5.0) answers the
+        # list query with unfiltered rows; a row whose uuid differs must
+        # never be mistaken for the requested dataset. The dataset is
+        # treated as absent and the create path runs, where the import POST
+        # -- the authoritative answer -- reports the real failure.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 2,
+                        "result": [
+                            {"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "table_name": "events"},
+                            {"id": 2, "uuid": "22222222-2222-4222-8222-222222222222", "table_name": "events"},
+                        ],
+                    },
+                },
+                {"status": 200, "body": {"count": 0, "result": []}},
+            ],
+            import_status=500,
         )
         settings = {
             "kind": "dataset",
@@ -443,29 +796,10 @@ class SupersetImportRunnerTest(unittest.TestCase):
         self.assertEqual(failure.category, "http_error")
         self.assertEqual(failure.status, 500)
         self.assertEqual(len(self.import_posts()), 1)
-        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
-
-    def test_dataset_create_identity_collision_detected_by_re_probe(self):
-        self.set_fixture(
-            dataset_probes=[
-                {"status": 404, "body": {"message": "Dataset not found"}},
-                {"status": 404, "body": {"message": "Dataset not found"}},
-            ],
-        )
-        settings = {
-            "kind": "dataset",
-            "uuid": DATASET_UUID,
-            "database_uuid": DATABASE_UUID,
-            "table_name": "events",
-        }
-        failure = self.run_runner_failure(settings)
-
-        # The import answered 200, but a 404 re-probe of our own UUID proves
-        # it was never created: a foreign dataset with the same (database,
-        # catalog, schema, table) identity absorbed the import unchanged.
-        self.assertEqual(failure.category, "identity_collision")
-        self.assertEqual(failure.status, 404)
-        self.assertEqual(len(self.import_posts()), 1)
+        # The non-matching rows were never mistaken for our dataset: no
+        # int-route probe and no PUT ever happened.
+        self.assertEqual(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID), [])
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d" % DATASET_ID), [])
         self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
 
     def test_database_update_puts_real_credentials(self):

@@ -1472,6 +1472,7 @@ _Appears in:_
 | `schema` _string_ | Schema identifies the table schema. |  | Optional: \{\} <br /> |
 | `catalog` _string_ | Catalog identifies the table catalog when supported by the database. |  | Optional: \{\} <br /> |
 | `extra` _string_ | Extra contains supported Superset dataset metadata and options. |  | Optional: \{\} <br /> |
+| `trigger` _string_ | Trigger is an opaque value that forces a new import when changed. Set a new value after rotating a referenced Secret to reapply the credentials. |  | Optional: \{\} <br /> |
 | `deletionPolicy` _[DeletionPolicy](#deletionpolicy)_ | DeletionPolicy is Retain: deleting this CR leaves the Superset asset intact. | Retain | Enum: [Retain] <br />Optional: \{\} <br /> |
 
 

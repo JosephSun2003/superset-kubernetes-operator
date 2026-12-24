@@ -21,7 +21,12 @@
 Imports run as a non-destructive PUT-first upsert: an asset that already
 exists in Superset is updated through its regular REST API (which never
 touches dataset columns/metrics), and only missing assets fall back to the
-import endpoint, posted with ``overwrite=false``.
+import endpoint, posted with ``overwrite=false``. Dataset existence resolves
+via the by-UUID item GET on 6.1+ and, when that endpoint is absent (6.0
+routes it as ``/<int:pk>``), via the list API's uuid filter; the dataset
+create path pre-checks the import identity because 6.0's assets import
+ignores ``overwrite=false``. Dataset imports require Superset >= 6.0 (5.0
+cannot filter by uuid and is unsupported).
 """
 
 import copy
@@ -141,26 +146,88 @@ def find_database_by_uuid(session, endpoint, headers, database_uuid):
     return rows[0]["id"]
 
 
-def maybe_refresh_dataset(session, endpoint, headers, asset_uuid):
-    """Refresh a dataset whose GET response shows an empty columns array.
+def find_dataset_by_uuid(session, endpoint, headers, dataset_uuid):
+    """Return the numeric id of the dataset with ``dataset_uuid``, or None.
+
+    Superset 6.0 routes the dataset item GET as ``/<int:pk>``, so a
+    UUID-keyed item GET 404s at the routing layer. The uuid is resolved
+    through the list endpoint's uuid filter instead (filterable on 6.0 and
+    6.1+). Rows are validated: a server that cannot filter by uuid (5.0)
+    answers with unfiltered rows, and a row whose ``uuid`` does not match
+    must never be mistaken for the requested dataset.
+    """
+    query = urllib.parse.quote("(filters:!((col:uuid,opr:eq,value:'" + dataset_uuid + "')))")
+    status, payload = get_json(session, endpoint + "/api/v1/dataset/?q=" + query, headers)
+    if status != 200:
+        raise ImportFailure("http_error", status)
+    for row in (payload or {}).get("result") or []:
+        if row.get("uuid") == dataset_uuid and row.get("id") is not None:
+            return row["id"]
+    return None
+
+
+def find_dataset_by_identity(session, endpoint, headers, asset_uuid, database_id, settings):
+    """Return the row of an existing dataset claiming this import identity.
+
+    Superset matches imports on (database, catalog, schema, table_name)
+    with keys the import leaves unset dropped from the matcher, so an unset
+    catalog or schema matches any value. On 6.0 the assets import hardcodes
+    ``overwrite=True`` (the ``overwrite`` form field is not parsed), so
+    importing over a foreign dataset with the same identity would rebind its
+    uuid and wipe its columns/metrics. This pre-flight detects that case so
+    the import can be refused before any mutation.
+
+    The list query narrows by table_name (plus schema/catalog only when the
+    spec sets them); the database is matched client-side via the row's
+    nested ``database.id`` because the ``database`` filter column supports
+    only ``rel_o_m``. Returns the colliding row or None. Best-effort: an
+    unresolvable query may be treated by callers as no collision found -- on
+    6.1+ the import itself returns a foreign asset unchanged and the
+    re-probe then reports identity_collision.
+    """
+    filters = ["(col:table_name,opr:eq,value:'" + settings["table_name"] + "')"]
+    if settings.get("schema"):
+        filters.append("(col:schema,opr:eq,value:'" + settings["schema"] + "')")
+    if settings.get("catalog"):
+        filters.append("(col:catalog,opr:eq,value:'" + settings["catalog"] + "')")
+    query = urllib.parse.quote("(filters:!(" + "".join(filters) + "))")
+    status, payload = get_json(session, endpoint + "/api/v1/dataset/?q=" + query, headers)
+    if status != 200:
+        raise ImportFailure("http_error", status)
+    for row in (payload or {}).get("result") or []:
+        if row.get("uuid") == asset_uuid:
+            continue
+        if row.get("table_name") != settings["table_name"]:
+            continue
+        if settings.get("schema") and row.get("schema") != settings["schema"]:
+            continue
+        if settings.get("catalog") and row.get("catalog") != settings["catalog"]:
+            continue
+        if (row.get("database") or {}).get("id") != database_id:
+            continue
+        return row
+    return None
+
+
+def maybe_refresh_dataset(session, endpoint, headers, dataset_id):
+    """Refresh the dataset ``dataset_id`` when its GET shows no columns.
 
     A freshly sparse-imported dataset -- and one restored from soft delete by
     the import, which arms the children sync and wipes columns -- starts
     without TableColumn rows; the refresh repopulates columns and metrics
-    from the source database. Best effort by design: any non-200 refresh
-    outcome is a non-fatal warning and never fails the import.
+    from the source database. The probe uses the numeric-id item GET, a
+    route every supported Superset version serves. Best effort by design:
+    any non-200 refresh outcome is a non-fatal warning and never fails the
+    import.
     """
-    status, payload = get_json(session, endpoint + "/api/v1/dataset/" + asset_uuid, headers)
+    status, payload = get_json(session, endpoint + "/api/v1/dataset/" + str(dataset_id), headers)
     if status != 200:
-        # Only the update path reaches this probe: on the create path a
-        # collision is already detected before calling here, so a 404 means
-        # the dataset vanished between the PUT and this probe -- anomalous,
+        # The dataset id was resolved by a successful probe moments earlier,
+        # so a 404 here means the dataset vanished in between -- anomalous,
         # but the refresh stays best-effort and the import still succeeds.
         return
-    payload = payload or {}
-    dataset_id = payload.get("id")
-    result = payload.get("result") or {}
-    if dataset_id is None or result.get("columns") != []:
+    result = (payload or {}).get("result") or {}
+    if result.get("columns") != []:
         return
     refresh_status, _ = http_request(
         session,
@@ -353,6 +420,46 @@ def merge_encrypted_extra_root(target, incoming, path):
             )
 
 
+def update_dataset(session, endpoint, headers, settings, asset_uuid, database_id, payload):
+    """PUT the submitted fields onto an existing dataset, then refresh if bare.
+
+    Update path: PUT only rewrites the submitted fields (plain setattr
+    loop), so existing columns/metrics -- and the charts bound to them --
+    are left untouched. UpdateDatasetCommand honors database_id: it pops
+    the key, resolves the Database model, and setattr()s it back onto
+    the dataset (superset/commands/dataset/update.py), so sending it
+    also performs a rebind when the target database differs.
+    """
+    dataset_id = (payload or {}).get("id")
+    result = (payload or {}).get("result") or {}
+    if dataset_id is None:
+        raise ValueError("dataset response is missing an id")
+    body = {"table_name": settings["table_name"], "database_id": database_id}
+    for key in ("sql", "schema", "catalog", "extra"):
+        if key in settings:
+            body[key] = settings[key]
+    # always_filter_main_dttm has load_default=False in DatasetPutSchema:
+    # omitting it would force False onto the dataset, so echo the stored
+    # value back whenever the GET response exposes it.
+    if "always_filter_main_dttm" in result:
+        body["always_filter_main_dttm"] = result["always_filter_main_dttm"]
+    put_headers = dict(headers)
+    put_headers["Content-Type"] = "application/json"
+    put_status, _ = http_request(
+        session,
+        endpoint + "/api/v1/dataset/" + str(dataset_id),
+        json.dumps(body).encode(),
+        put_headers,
+        "PUT",
+    )
+    if put_status != 200:
+        raise ImportFailure("http_error", put_status)
+    # A dataset left with zero columns (e.g. wrecked by a destructive
+    # import) is healed by the refresh; populated datasets skip it.
+    maybe_refresh_dataset(session, endpoint, headers, dataset_id)
+    print("dataset updated: " + asset_uuid)
+
+
 def run_dataset(session, endpoint, headers, settings, asset_uuid, fields, bundle):
     # The dataset always targets a database that must already exist: the
     # sparse import bundle resolves database_uuid against it, and the PUT
@@ -364,66 +471,68 @@ def run_dataset(session, endpoint, headers, settings, asset_uuid, fields, bundle
 
     status, payload = get_json(session, endpoint + "/api/v1/dataset/" + asset_uuid, headers)
     if status == 200:
-        # Update path: PUT only rewrites the submitted fields (plain setattr
-        # loop), so existing columns/metrics -- and the charts bound to them --
-        # are left untouched. UpdateDatasetCommand honors database_id: it pops
-        # the key, resolves the Database model, and setattr()s it back onto
-        # the dataset (superset/commands/dataset/update.py), so sending it
-        # also performs a rebind when the target database differs.
-        dataset_id = (payload or {}).get("id")
-        result = (payload or {}).get("result") or {}
-        if dataset_id is None:
-            raise ValueError("dataset response is missing an id")
-        body = {"table_name": settings["table_name"], "database_id": database_id}
-        for key in ("sql", "schema", "catalog", "extra"):
-            if key in settings:
-                body[key] = settings[key]
-        # always_filter_main_dttm has load_default=False in DatasetPutSchema:
-        # omitting it would force False onto the dataset, so echo the stored
-        # value back whenever the GET response exposes it.
-        if "always_filter_main_dttm" in result:
-            body["always_filter_main_dttm"] = result["always_filter_main_dttm"]
-        put_headers = dict(headers)
-        put_headers["Content-Type"] = "application/json"
-        put_status, _ = http_request(
-            session,
-            endpoint + "/api/v1/dataset/" + str(dataset_id),
-            json.dumps(body).encode(),
-            put_headers,
-            "PUT",
-        )
-        if put_status != 200:
-            raise ImportFailure("http_error", put_status)
-        # A dataset left with zero columns (e.g. wrecked by a destructive
-        # import) is healed by the refresh; populated datasets skip it.
-        maybe_refresh_dataset(session, endpoint, headers, asset_uuid)
-        print("dataset updated: " + asset_uuid)
+        # 6.1+ also serves the dataset item GET keyed by uuid.
+        update_dataset(session, endpoint, headers, settings, asset_uuid, database_id, payload)
         return
     if status != 404:
         raise ImportFailure("http_error", status)
 
-    # Create path: the bundle's UUID was just verified to be absent, so
-    # overwrite=false cannot clobber an existing asset. The import endpoint
-    # answers with an unconditional {"message": "OK"}, so a 200 means the
-    # dataset was created OR that an identity match (same database, catalog,
-    # schema and table_name, different UUID) was silently returned unchanged;
-    # the re-probe below distinguishes the two.
+    # 6.0 routes the dataset item GET as /<int:pk>, so the UUID-keyed probe
+    # above 404s at the routing layer even when the dataset exists.
+    # Disambiguate through the list endpoint's uuid filter. A failing lookup
+    # is a warning, not fatal: the import POST below is authoritative and
+    # surfaces the real API error (this also keeps a 5.0 server, which
+    # cannot filter datasets by uuid at all, failing through its import
+    # path rather than at the lookup).
+    try:
+        dataset_id = find_dataset_by_uuid(session, endpoint, headers, asset_uuid)
+    except ImportFailure as failure:
+        print("dataset uuid lookup failed: HTTP " + str(failure.status), file=sys.stderr)
+        dataset_id = None
+    if dataset_id is not None:
+        status, payload = get_json(session, endpoint + "/api/v1/dataset/" + str(dataset_id), headers)
+        if status == 200:
+            update_dataset(session, endpoint, headers, settings, asset_uuid, database_id, payload)
+            return
+        if status != 404:
+            raise ImportFailure("http_error", status)
+        # Deleted between the two calls: fall through to the create path.
+
+    # Create path. The pre-flight below runs on every create (no version
+    # read): on 6.0 the assets import hardcodes overwrite=True and ignores
+    # the overwrite form field, so importing over a foreign dataset with
+    # the same identity (same database, catalog, schema and table_name)
+    # would rebind its uuid and wipe its columns/metrics -- the pre-flight
+    # refuses without importing. On 6.1+ it merely shortens the path to the
+    # same IdentityCollision outcome. The import endpoint answers with an
+    # unconditional {"message": "OK"}, so the re-probe below still
+    # distinguishes a real creation from a silent no-op the pre-flight
+    # could not see.
+    collision = None
+    try:
+        collision = find_dataset_by_identity(session, endpoint, headers, asset_uuid, database_id, settings)
+    except ImportFailure as failure:
+        # Best-effort guard: an unresolvable identity query is a warning,
+        # not a refusal -- on 6.1+ the import itself then returns a foreign
+        # asset unchanged and the re-probe below reports identity_collision.
+        print("dataset identity pre-flight failed: HTTP " + str(failure.status), file=sys.stderr)
+    if collision is not None:
+        raise ImportFailure("identity_collision", 404)
     post_status = import_bundle(session, endpoint, headers, fields, bundle)
     if post_status != 200:
         raise ImportFailure("http_error", post_status)
-    # Collision check: find_existing_by_import_identity matches on (database,
-    # catalog, schema, table_name) and, with overwrite=false, returns the
-    # existing dataset unchanged -- a 404 on our own UUID therefore proves
-    # the import no-opped onto that foreign dataset and our UUID was never
-    # created.
-    status, payload = get_json(session, endpoint + "/api/v1/dataset/" + asset_uuid, headers)
-    if status == 404:
+    # Collision check: find_dataset_by_uuid must now resolve OUR uuid -- a
+    # miss after a 200 proves the import no-opped onto a foreign dataset
+    # with the same identity. Unlike the pre-import lookup, a failure here
+    # is NOT swallowed: a transient list failure after a successful import
+    # must surface as http_error and be retried, not be misreported as a
+    # collision.
+    dataset_id = find_dataset_by_uuid(session, endpoint, headers, asset_uuid)
+    if dataset_id is None:
         raise ImportFailure("identity_collision", 404)
-    if status != 200:
-        raise ImportFailure("http_error", status)
     # A fresh sparse import creates the dataset with zero columns and the
     # refresh repopulates them.
-    maybe_refresh_dataset(session, endpoint, headers, asset_uuid)
+    maybe_refresh_dataset(session, endpoint, headers, dataset_id)
     print("dataset imported: " + asset_uuid)
 
 
