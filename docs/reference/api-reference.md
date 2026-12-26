@@ -1397,7 +1397,7 @@ _Appears in:_
 | `engine` _string_ | Engine is the SQLAlchemy dialect (for example postgresql or mysql+pymysql). Required when uriFrom supplies a full URI. |  | Optional: \{\} <br /> |
 | `connection` _[DatabaseConnectionSpec](#databaseconnectionspec)_ | Connection supplies structured database connection settings. Mutually exclusive with uriFrom. |  | Optional: \{\} <br /> |
 | `uriFrom` _[SecretKeySelector](https://pkg.go.dev/k8s.io/api/core/v1#SecretKeySelector)_ | URIFrom references a Secret key containing the complete SQLAlchemy URI. Plaintext URI values are intentionally unsupported. |  | Optional: \{\} <br /> |
-| `encryptedExtraFrom` _[SecretJSONPathSpec](#secretjsonpathspec) array_ | EncryptedExtraFrom maps encrypted_extra fields to Secret keys. Requires Superset 6.1.0 or later. |  | Optional: \{\} <br /> |
+| `encryptedExtraFrom` _[SecretJSONPathSpec](#secretjsonpathspec) array_ | EncryptedExtraFrom maps encrypted_extra fields to Secret keys. Requires Superset 6.0.0 or later. |  | Optional: \{\} <br /> |
 | `sshTunnelFrom` _[SecretKeySelector](https://pkg.go.dev/k8s.io/api/core/v1#SecretKeySelector)_ | SSHTunnelFrom references the serialized SSH tunnel configuration. |  | Optional: \{\} <br /> |
 | `sshTunnelPasswordFrom` _[SecretKeySelector](https://pkg.go.dev/k8s.io/api/core/v1#SecretKeySelector)_ | SSHTunnelPasswordFrom supplies the SSH tunnel password. |  | Optional: \{\} <br /> |
 | `sshTunnelPrivateKeyFrom` _[SecretKeySelector](https://pkg.go.dev/k8s.io/api/core/v1#SecretKeySelector)_ | SSHTunnelPrivateKeyFrom supplies the SSH private key. |  | Optional: \{\} <br /> |
@@ -1472,6 +1472,7 @@ _Appears in:_
 | `schema` _string_ | Schema identifies the table schema. |  | Optional: \{\} <br /> |
 | `catalog` _string_ | Catalog identifies the table catalog when supported by the database. |  | Optional: \{\} <br /> |
 | `extra` _string_ | Extra contains supported Superset dataset metadata and options. |  | Optional: \{\} <br /> |
+| `trigger` _string_ | Trigger is an opaque value that forces a new import when changed. Set a new value after rotating a referenced Secret to reapply the credentials. |  | Optional: \{\} <br /> |
 | `deletionPolicy` _[DeletionPolicy](#deletionpolicy)_ | DeletionPolicy is Retain: deleting this CR leaves the Superset asset intact. | Retain | Enum: [Retain] <br />Optional: \{\} <br /> |
 
 

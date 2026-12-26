@@ -19,12 +19,12 @@
 """In-process unit tests for the stdlib-only Superset asset import runner.
 
 A stub HTTP server implements the slice of the Superset REST API the runner
-touches (login, CSRF, database lookup, dataset probe/update/refresh, asset
-import) with fixture-driven responses. Every request is recorded with its
-JSON or multipart body parsed, so tests assert on exact payloads: the
-PUT-first update bodies, the sparse import bundles, credential masking, and
-the best-effort dataset refresh. The failure classifier and the
-termination-message writer are exercised directly.
+touches (login, CSRF, database lookup, dataset list lookup, dataset
+probe/update/refresh, asset import) with fixture-driven responses. Every
+request is recorded with its JSON or multipart body parsed, so tests assert
+on exact payloads: the PUT-first update bodies, the sparse import bundles,
+credential masking, and the best-effort dataset refresh. The failure
+classifier and the termination-message writer are exercised directly.
 """
 
 import contextlib
@@ -168,6 +168,13 @@ class StubSupersetHandler(BaseHTTPRequestHandler):
             if isinstance(listing, list):
                 listing = listing.pop(0) if len(listing) > 1 else listing[0]
             self._respond(200, listing)
+        elif self.command == "GET" and path == "/api/v1/dataset/":
+            # List responses (uuid resolution, identity pre-flight, and the
+            # post-import re-probe) are consumed in order; the last one
+            # repeats (same convention as dataset_probes and database_list).
+            listings = fixture["dataset_list"]
+            listing = listings.pop(0) if len(listings) > 1 else listings[0]
+            self._respond(listing["status"], listing.get("body", {}))
         elif self.command == "GET" and path.startswith("/api/v1/dataset/"):
             # Probe responses are consumed in order; the last one repeats.
             probes = fixture["dataset_probes"]
@@ -224,6 +231,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
         """Install per-test stub responses; defaults describe a successful dataset update."""
         fixture = {
             "database_list": {"count": 1, "result": [{"id": DATABASE_ID, "uuid": DATABASE_UUID}]},
+            "dataset_list": [{"status": 200, "body": {"count": 0, "result": []}}],
             "dataset_probes": [
                 {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": [{"column_name": "id"}]}}}
             ],
@@ -285,6 +293,12 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 {"status": 404, "body": {"message": "Dataset not found"}},
                 {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
             ],
+            dataset_list=[
+                # uuid disambiguation, identity pre-flight, post-import re-probe.
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
         )
         settings = {
             "kind": "dataset",
@@ -309,9 +323,25 @@ class SupersetImportRunnerTest(unittest.TestCase):
         lookup = self.single("GET", "/api/v1/database/")
         self.assertIn("value:'%s'" % DATABASE_UUID, urllib.parse.unquote(lookup["query"]))
 
-        # One probe before the import (404), the collision re-probe after it,
-        # and the refresh probe inside maybe_refresh_dataset.
-        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/" + DATASET_UUID)), 3)
+        # 6.0-style resolution: the UUID-keyed item GET 404s (6.0 routes the
+        # item as /<int:pk>), so existence falls to the list endpoint -- a
+        # uuid-filtered disambiguation before the import, the
+        # table_name-filtered identity pre-flight, and a uuid-filtered
+        # re-probe after it. The resolved dataset is then probed on the
+        # int-route item GET (served by every version) for the refresh.
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/" + DATASET_UUID)), 1)
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID)), 1)
+        lists = self.all_requests("GET", "/api/v1/dataset/")
+        self.assertEqual(len(lists), 3)
+        uuid_filter = "(filters:!((col:uuid,opr:eq,value:'%s')))" % DATASET_UUID
+        self.assertTrue(lists[0]["query"].startswith("q="), lists[0]["query"])
+        self.assertEqual(urllib.parse.unquote(lists[0]["query"][2:]), uuid_filter)
+        self.assertEqual(
+            urllib.parse.unquote(lists[1]["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')))",
+        )
+        self.assertTrue(lists[2]["query"].startswith("q="), lists[2]["query"])
+        self.assertEqual(urllib.parse.unquote(lists[2]["query"][2:]), uuid_filter)
 
         imported = self.only_multipart()
         self.assert_authorized(imported)
@@ -427,10 +457,333 @@ class SupersetImportRunnerTest(unittest.TestCase):
 
     def test_dataset_create_re_probe_failure_raises_http_error(self):
         self.set_fixture(
-            dataset_probes=[
-                {"status": 404, "body": {"message": "Dataset not found"}},
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
                 {"status": 500, "body": {"message": "boom"}},
             ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        # The import answered 200, but the post-import re-probe (now a list
+        # lookup) failed transiently: that must surface as http_error and be
+        # retried, NOT be misreported as an identity_collision.
+        self.assertEqual(failure.category, "http_error")
+        self.assertEqual(failure.status, 500)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_create_identity_collision_detected_by_re_probe(self):
+        # Every list lookup comes up empty: the uuid disambiguation and the
+        # identity pre-flight before the import, and the re-probe after it.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        # The import answered 200, but the post-import re-probe (list uuid
+        # filter) finds nothing: a foreign dataset with the same (database,
+        # catalog, schema, table) identity that the pre-flight could not see
+        # absorbed the import unchanged, so our UUID was never created.
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/")), 3)
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_update_60_resolves_uuid_via_list_and_int_route(self):
+        # Superset 6.0 routes the dataset item GET as /<int:pk>, so the
+        # UUID-keyed probe 404s even though the dataset exists. The uuid is
+        # resolved through the list endpoint and the dataset is then probed
+        # (and PUT) via the int route, which every version serves.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {
+                    "status": 200,
+                    "body": {
+                        "id": DATASET_ID,
+                        "result": {"columns": [{"column_name": "id"}], "always_filter_main_dttm": True},
+                    },
+                },
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "sql": "SELECT id FROM events",
+            "schema": "public",
+        }
+        out, _ = self.run_runner(settings)
+
+        lists = self.all_requests("GET", "/api/v1/dataset/")
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(
+            urllib.parse.unquote(lists[0]["query"][2:]),
+            "(filters:!((col:uuid,opr:eq,value:'%s')))" % DATASET_UUID,
+        )
+        # The int-route item GET resolved the dataset (no import POST was
+        # ever needed) and the PUT went to the same int route. Two int-route
+        # GETs are expected: the payload fetch feeding the PUT body, and
+        # maybe_refresh_dataset's post-PUT columns check (columns populated,
+        # so no refresh PUT follows).
+        self.assertEqual(len(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID)), 2)
+        self.assertEqual(self.import_posts(), [])
+        put = self.single("PUT", "/api/v1/dataset/%d" % DATASET_ID)
+        self.assert_authorized(put)
+        self.assertEqual(
+            put["json"],
+            {
+                "table_name": "events",
+                "database_id": DATABASE_ID,
+                "sql": "SELECT id FROM events",
+                "schema": "public",
+                "always_filter_main_dttm": True,
+            },
+        )
+        for absent in ("uuid", "columns", "metrics", "editors"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, put["json"])
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+        self.assertIn("dataset updated: " + DATASET_UUID, out)
+
+    def test_dataset_create_preflight_refuses_foreign_identity(self):
+        # The pre-flight runs before any mutation: a foreign dataset claiming
+        # the same (database, catalog, schema, table) identity -- same
+        # table_name and database, different uuid -- is refused without
+        # importing (on 6.0 the import hardcodes overwrite=True and would
+        # rebind the foreign dataset's uuid, wiping its columns/metrics).
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "public",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "schema": "public",
+        }
+        failure = self.run_runner_failure(settings)
+
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        # The refusal happens BEFORE the import: no bundle was ever posted.
+        self.assertEqual(self.import_posts(), [])
+        # The pre-flight narrowed by table_name AND schema (both set in the
+        # spec); the database is matched client-side via the nested row.
+        preflight = self.all_requests("GET", "/api/v1/dataset/")[1]
+        self.assertEqual(
+            urllib.parse.unquote(preflight["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')"
+            "(col:schema,opr:eq,value:'public')))",
+        )
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
+
+    def test_dataset_create_preflight_unset_schema_matches_any(self):
+        # Superset's import identity matcher drops keys the spec leaves
+        # unset, so a spec without a schema collides with a foreign dataset
+        # whose schema is set to anything -- the pre-flight mirrors that by
+        # skipping the schema check when the spec omits it.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "public",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        failure = self.run_runner_failure(settings)
+
+        self.assertEqual(failure.category, "identity_collision")
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(self.import_posts(), [])
+        # No schema filter is sent when the spec omits the schema.
+        preflight = self.all_requests("GET", "/api/v1/dataset/")[1]
+        self.assertEqual(
+            urllib.parse.unquote(preflight["query"][2:]),
+            "(filters:!((col:table_name,opr:eq,value:'events')))",
+        )
+
+    def test_dataset_create_preflight_schema_mismatch_proceeds_to_import(self):
+        # A foreign dataset whose schema differs is NOT an identity match:
+        # the pre-flight lets the import through and it creates our dataset.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 1,
+                        "result": [
+                            {
+                                "id": 99,
+                                "uuid": "9f8e7d6c-5b4a-4938-8271-6f5e4d3c2b1a",
+                                "table_name": "events",
+                                "schema": "staging",
+                                "database": {"id": DATABASE_ID, "database_name": "analytics"},
+                            }
+                        ],
+                    },
+                },
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+            "schema": "public",
+        }
+        out, _ = self.run_runner(settings)
+
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_uuid_lookup_failure_warns_and_imports(self):
+        # A failing uuid disambiguation is a warning, not fatal: the runner
+        # treats the dataset as unresolved and proceeds to the create path,
+        # where the import POST is authoritative.
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 500, "body": {"message": "boom"}},
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        out, err = self.run_runner(settings)
+
+        self.assertIn("dataset uuid lookup failed: HTTP 500", err)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_create_preflight_failure_warns_and_imports(self):
+        # The identity pre-flight is a best-effort guard: an unresolvable
+        # query is a warning and the import proceeds (on 6.1+ the import
+        # itself then returns a foreign asset unchanged and the re-probe
+        # reports identity_collision).
+        self.set_fixture(
+            dataset_probes=[
+                {"status": 404, "body": {"message": "Dataset not found"}},
+                {"status": 200, "body": {"id": DATASET_ID, "result": {"columns": []}}},
+            ],
+            dataset_list=[
+                {"status": 200, "body": {"count": 0, "result": []}},
+                {"status": 500, "body": {"message": "boom"}},
+                {"status": 200, "body": {"count": 1, "result": [{"id": DATASET_ID, "uuid": DATASET_UUID}]}},
+            ],
+        )
+        settings = {
+            "kind": "dataset",
+            "uuid": DATASET_UUID,
+            "database_uuid": DATABASE_UUID,
+            "table_name": "events",
+        }
+        out, err = self.run_runner(settings)
+
+        self.assertIn("dataset identity pre-flight failed: HTTP 500", err)
+        self.assertEqual(len(self.import_posts()), 1)
+        self.single("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID)
+        self.assertIn("dataset imported: " + DATASET_UUID, out)
+
+    def test_dataset_uuid_lookup_never_mistakes_foreign_rows(self):
+        # A server that cannot filter datasets by uuid (5.0) answers the
+        # list query with unfiltered rows; a row whose uuid differs must
+        # never be mistaken for the requested dataset. The dataset is
+        # treated as absent and the create path runs, where the import POST
+        # -- the authoritative answer -- reports the real failure.
+        self.set_fixture(
+            dataset_probes=[{"status": 404, "body": {"message": "Dataset not found"}}],
+            dataset_list=[
+                {
+                    "status": 200,
+                    "body": {
+                        "count": 2,
+                        "result": [
+                            {"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "table_name": "events"},
+                            {"id": 2, "uuid": "22222222-2222-4222-8222-222222222222", "table_name": "events"},
+                        ],
+                    },
+                },
+                {"status": 200, "body": {"count": 0, "result": []}},
+            ],
+            import_status=500,
         )
         settings = {
             "kind": "dataset",
@@ -443,39 +796,26 @@ class SupersetImportRunnerTest(unittest.TestCase):
         self.assertEqual(failure.category, "http_error")
         self.assertEqual(failure.status, 500)
         self.assertEqual(len(self.import_posts()), 1)
-        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
-
-    def test_dataset_create_identity_collision_detected_by_re_probe(self):
-        self.set_fixture(
-            dataset_probes=[
-                {"status": 404, "body": {"message": "Dataset not found"}},
-                {"status": 404, "body": {"message": "Dataset not found"}},
-            ],
-        )
-        settings = {
-            "kind": "dataset",
-            "uuid": DATASET_UUID,
-            "database_uuid": DATABASE_UUID,
-            "table_name": "events",
-        }
-        failure = self.run_runner_failure(settings)
-
-        # The import answered 200, but a 404 re-probe of our own UUID proves
-        # it was never created: a foreign dataset with the same (database,
-        # catalog, schema, table) identity absorbed the import unchanged.
-        self.assertEqual(failure.category, "identity_collision")
-        self.assertEqual(failure.status, 404)
-        self.assertEqual(len(self.import_posts()), 1)
+        # The non-matching rows were never mistaken for our dataset: no
+        # int-route probe and no PUT ever happened.
+        self.assertEqual(self.all_requests("GET", "/api/v1/dataset/%d" % DATASET_ID), [])
+        self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d" % DATASET_ID), [])
         self.assertEqual(self.all_requests("PUT", "/api/v1/dataset/%d/refresh" % DATASET_ID), [])
 
     def test_database_update_puts_real_credentials(self):
+        private_key = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "b3BlbnNzaC1rZXktdjEAAAAABG9ja2Vycw==\n"
+            "-----END OPENSSH PRIVATE KEY-----\n"
+        )
         env = {
             "DATABASE_URI": "postgresql://svc_acc:Sup3r%21secret@db.example.com:5432/analytics",
             "SSH_TUNNEL": json.dumps({"server": "bastion.example.com", "port": "22", "username": "tunnel"}),
             "SSH_TUNNEL_PASSWORD": "tunnelpw",
             "SSH_TUNNEL_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----",
             "SSH_TUNNEL_PRIVATE_KEY_PASSWORD": "keypw",
-            "ENCRYPTED_EXTRA_1": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_1": private_key,
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
             "DB_HOST": "ignored.example.com",
         }
         settings = {
@@ -486,7 +826,9 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "allow_file_upload": "false",
             "expose_in_sqllab": "true",
             "impersonate_user": "false",
-            "encrypted_extra_path_1": "$.parameters",
+            "superset_version": "6.1.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
         }
         out, _ = self.run_runner(settings, env)
 
@@ -503,7 +845,16 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 "allow_file_upload": False,
                 "expose_in_sqllab": True,
                 "impersonate_user": False,
-                "masked_encrypted_extra": json.dumps({"$.parameters": '{"service_name":"prod"}'}),
+                # The PUT carries the NESTED operator-managed document with
+                # real values: the unparseable PEM string as a leaf string and
+                # the JSON-parseable value as a nested object. Superset
+                # replaces the stored encrypted_extra with this document.
+                "masked_encrypted_extra": json.dumps(
+                    {
+                        "credentials_info": {"private_key": private_key},
+                        "parameters": {"service_name": "prod"},
+                    }
+                ),
                 "ssh_tunnel": {
                     "server": "bastion.example.com",
                     "port": "22",
@@ -566,7 +917,9 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "DB_PASSWORD": "p@ss",
             "SSH_TUNNEL": json.dumps({"server": "bastion.example.com", "port": "22"}),
             "SSH_TUNNEL_PASSWORD": "tunnelpw",
-            "ENCRYPTED_EXTRA_1": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_1": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
+            "ENCRYPTED_EXTRA_3": "12345",
         }
         settings = {
             "kind": "database",
@@ -574,7 +927,10 @@ class SupersetImportRunnerTest(unittest.TestCase):
             "name": "analytics",
             "engine": "postgresql+psycopg2",
             "allow_dml": "true",
-            "encrypted_extra_path_1": "$.parameters",
+            "superset_version": "6.1.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
+            "encrypted_extra_path_3": "$.numeric",
         }
         out, _ = self.run_runner(settings, env)
 
@@ -590,9 +946,19 @@ class SupersetImportRunnerTest(unittest.TestCase):
         )
         self.assertEqual(json.loads(fields["ssh_tunnel_private_keys"]), {})
         self.assertEqual(json.loads(fields["ssh_tunnel_private_key_passwords"]), {})
+        # Only values that did NOT coerce to a JSON object or array ride in
+        # the secrets form field: the PEM (unparseable) and the numeric
+        # string (scalar parse -- it stays the original raw string instead
+        # of becoming a number); the object blob is placed inline in the
+        # bundle document.
         self.assertEqual(
             json.loads(fields["encrypted_extra_secrets"]),
-            {"databases/%s.yaml" % DATABASE_UUID: {"$.parameters": '{"service_name":"prod"}'}},
+            {
+                "databases/%s.yaml" % DATABASE_UUID: {
+                    "$.credentials_info.private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+                    "$.numeric": "12345",
+                }
+            },
         )
 
         bundle = imported["bundle"]
@@ -614,11 +980,221 @@ class SupersetImportRunnerTest(unittest.TestCase):
                 "extra": {},
                 "ssh_tunnel": {"server": "bastion.example.com", "port": "22"},
                 "allow_dml": True,
-                "masked_encrypted_extra": json.dumps({"$.parameters": "**********"}),
+                # The masked document is NESTED: the PEM and scalar-parseable
+                # leaves are PASSWORD_MASK (injected server-side from the
+                # secrets form field), the object blob rides inline whole.
+                "masked_encrypted_extra": json.dumps(
+                    {
+                        "credentials_info": {
+                            "private_key": superset_import_runner.PASSWORD_MASK
+                        },
+                        "parameters": {"service_name": "prod"},
+                        "numeric": superset_import_runner.PASSWORD_MASK,
+                    }
+                ),
             },
         )
         self.assertNotIn("p@ss", asset["sqlalchemy_uri"])
+        self.assertNotIn("encrypted_extra", asset)
         self.assertIn("database imported: " + DATABASE_UUID, out)
+
+    def test_database_create_pre_61_sends_plaintext_encrypted_extra(self):
+        # Superset 6.0's import schema accepts only plaintext encrypted_extra:
+        # no masked_encrypted_extra in the bundle and no non-empty secrets
+        # form field (6.0 ignores unknown form fields anyway).
+        self.set_fixture(
+            database_list=[
+                {"count": 0, "result": []},
+                {"count": 1, "result": [{"id": DATABASE_ID, "uuid": DATABASE_UUID}]},
+            ],
+        )
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "DB_PORT": "5432",
+            "DB_NAME": "superset",
+            "DB_USERNAME": "svc_acc",
+            "DB_PASSWORD": "p@ss",
+            "ENCRYPTED_EXTRA_1": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ENCRYPTED_EXTRA_2": '{"service_name":"prod"}',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "engine": "postgresql+psycopg2",
+            "superset_version": "6.0.0",
+            "encrypted_extra_path_1": "$.credentials_info.private_key",
+            "encrypted_extra_path_2": "$.parameters",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        imported = self.only_multipart()
+        fields = imported["fields"]
+        self.assertEqual(
+            json.loads(fields["encrypted_extra_secrets"]),
+            {"databases/%s.yaml" % DATABASE_UUID: {}},
+        )
+        asset = json.loads(imported["bundle"]["import/databases/%s.yaml" % DATABASE_UUID])
+        self.assertNotIn("masked_encrypted_extra", asset)
+        self.assertEqual(
+            json.loads(asset["encrypted_extra"]),
+            {
+                "credentials_info": {"private_key": "-----BEGIN OPENSSH PRIVATE KEY-----"},
+                "parameters": {"service_name": "prod"},
+            },
+        )
+        self.assertIn("database imported: " + DATABASE_UUID, out)
+
+    def test_database_update_root_path_merges_object_value(self):
+        # A root "$" path seeds the document base with its parsed JSON object;
+        # a later entry grafts onto it. The parsed object rides inline
+        # unmasked in both documents; only unparseable values get masked.
+        # No superset_version is set: a missing version assumes 6.1+ (the
+        # masked path). Entries are deliberately listed out of index order to
+        # pin the deterministic index-ordered build via the serialized key
+        # order.
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "DB_PORT": "5432",
+            "DB_NAME": "superset",
+            "DB_USERNAME": "svc_acc",
+            "DB_PASSWORD": "p@ss",
+            "ENCRYPTED_EXTRA_2": "topsecret",
+            "ENCRYPTED_EXTRA_1": '{"credentials_info": {"private_key": "pem-data"}}',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "engine": "postgresql+psycopg2",
+            "encrypted_extra_path_1": "$",
+            "encrypted_extra_path_2": "$.credentials_info.password",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        body = self.single("PUT", "/api/v1/database/%d" % DATABASE_ID)["json"]
+        self.assertEqual(
+            body["masked_encrypted_extra"],
+            json.dumps({"credentials_info": {"private_key": "pem-data", "password": "topsecret"}}),
+        )
+        self.assertNotIn("encrypted_extra", body)
+        self.assertIn("database updated: " + DATABASE_UUID, out)
+
+    def test_database_update_bracket_paths_and_scalar_strings_stay_strings(self):
+        # Bracket segments: quoted content is a string key (even all digits),
+        # all-digit content is a list index. Only JSON objects and arrays
+        # coerce to structured values: a scalar-parseable value ("12345")
+        # stays the ORIGINAL raw string leaf (str(parsed) would be lossy:
+        # True -> "True", 1.50 -> "1.5", quotes dropped), while an array
+        # blob lands as a real JSON array.
+        env = {
+            "DB_HOST": "postgres.default.svc",
+            "ENCRYPTED_EXTRA_1": "not-json",
+            "ENCRYPTED_EXTRA_2": "12345",
+            "ENCRYPTED_EXTRA_3": "digit-key",
+            "ENCRYPTED_EXTRA_4": '["a","b"]',
+        }
+        settings = {
+            "kind": "database",
+            "uuid": DATABASE_UUID,
+            "name": "analytics",
+            "encrypted_extra_path_1": '$.a["b"]',
+            "encrypted_extra_path_2": "$.list[0]",
+            "encrypted_extra_path_3": '$.digits["1"]',
+            "encrypted_extra_path_4": "$.array",
+        }
+        out, _ = self.run_runner(settings, env)
+
+        body = self.single("PUT", "/api/v1/database/%d" % DATABASE_ID)["json"]
+        self.assertEqual(
+            json.loads(body["masked_encrypted_extra"]),
+            {
+                "a": {"b": "not-json"},
+                "list": ["12345"],
+                "digits": {"1": "digit-key"},
+                "array": ["a", "b"],
+            },
+        )
+        self.assertIn("database updated: " + DATABASE_UUID, out)
+
+    def test_coerce_secret_value_only_containers_coerce(self):
+        # Only JSON objects and arrays count as structured: dict/list values
+        # are returned parsed with parsed_as_json=True; parse failures AND
+        # scalar parses (number, bool, null, bare JSON string) fall back to
+        # the ORIGINAL raw string, because str(parsed) would be lossy
+        # ("true" -> "True", 1.50 -> "1.5", quotes dropped).
+        cases = [
+            ('{"service_name": "prod"}', {"service_name": "prod"}, True),
+            ('["a", "b"]', ["a", "b"], True),
+            ("12345", "12345", False),
+            ("1.50", "1.50", False),
+            ("true", "true", False),
+            ("null", "null", False),
+            ('"quoted string"', '"quoted string"', False),
+            ("not-json", "not-json", False),
+        ]
+        for raw, coerced, parsed_as_json in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    superset_import_runner.coerce_secret_value(raw),
+                    (coerced, parsed_as_json),
+                )
+
+    def test_database_encrypted_extra_configuration_errors(self):
+        # Invalid encryptedExtraFrom configuration is terminal for the
+        # current checksum: it surfaces as config_error (the no-retry
+        # category) and the documents are built before any HTTP traffic, so
+        # not even the login request happens.
+        base_settings = {"kind": "database", "uuid": DATABASE_UUID, "name": "analytics"}
+        cases = [
+            (
+                "conflicting paths",
+                {"ENCRYPTED_EXTRA_1": "leaf", "ENCRYPTED_EXTRA_2": "deep"},
+                {"encrypted_extra_path_1": "$.a", "encrypted_extra_path_2": "$.a.b"},
+            ),
+            (
+                "duplicate path",
+                {"ENCRYPTED_EXTRA_1": "one", "ENCRYPTED_EXTRA_2": "two"},
+                {"encrypted_extra_path_1": "$.a", "encrypted_extra_path_2": "$.a"},
+            ),
+            (
+                "leaf overwrite",
+                {"ENCRYPTED_EXTRA_1": '{"a": {"b": 1}}', "ENCRYPTED_EXTRA_2": "leaf"},
+                {"encrypted_extra_path_1": "$.a.b", "encrypted_extra_path_2": "$.a"},
+            ),
+            (
+                "list index out of range",
+                {"ENCRYPTED_EXTRA_1": "value"},
+                {"encrypted_extra_path_1": "$.a[2]"},
+            ),
+            (
+                "missing path setting",
+                {"ENCRYPTED_EXTRA_3": "value"},
+                {},
+            ),
+            (
+                "invalid JSONPath",
+                {"ENCRYPTED_EXTRA_1": "value"},
+                {"encrypted_extra_path_1": "a.b"},
+            ),
+            (
+                "root value is not a JSON object",
+                {"ENCRYPTED_EXTRA_1": "scalar"},
+                {"encrypted_extra_path_1": "$"},
+            ),
+        ]
+        for description, env, extra_settings in cases:
+            with self.subTest(description=description):
+                settings = dict(base_settings)
+                settings.update(extra_settings)
+                failure = self.run_runner_failure(settings, env)
+
+                self.assertEqual(failure.category, "config_error")
+                self.assertEqual(failure.status, 400)
+                self.assertEqual(
+                    superset_import_runner.classify_failure(failure), "config_error"
+                )
+                self.assertEqual(self.requests, [])
 
     def test_database_create_identity_collision_detected_by_re_resolve(self):
         # Both lookups come up empty: the pre-import check and the
@@ -674,7 +1250,8 @@ class SupersetImportRunnerTest(unittest.TestCase):
     def test_classify_failure(self):
         # 4xx responses are user-side configuration errors (retrying cannot
         # fix them) except the transient 408/429; everything else keeps its
-        # own category.
+        # own category, including an explicit config_error raised for invalid
+        # encryptedExtraFrom configuration.
         cases = [
             (("http_error", 404), "config_error"),
             (("http_error", 401), "config_error"),
@@ -682,6 +1259,7 @@ class SupersetImportRunnerTest(unittest.TestCase):
             (("http_error", 408), "http_error"),
             (("http_error", 429), "http_error"),
             (("http_error", 500), "http_error"),
+            (("config_error", 400), "config_error"),
             (("connection_error", "unknown"), "connection_error"),
             (("identity_collision", 404), "identity_collision"),
         ]

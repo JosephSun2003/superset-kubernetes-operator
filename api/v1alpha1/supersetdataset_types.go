@@ -48,6 +48,10 @@ type SupersetDatasetSpec struct {
 	// Extra contains supported Superset dataset metadata and options.
 	// +optional
 	Extra *string `json:"extra,omitempty"`
+	// Trigger is an opaque value that forces a new import when changed. Set a
+	// new value after rotating a referenced Secret to reapply the credentials.
+	// +optional
+	Trigger *string `json:"trigger,omitempty"`
 	// DeletionPolicy is Retain: deleting this CR leaves the Superset asset intact.
 	// +kubebuilder:default=Retain
 	// +optional

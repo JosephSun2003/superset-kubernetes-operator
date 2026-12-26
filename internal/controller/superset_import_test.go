@@ -148,7 +148,7 @@ func TestBuildDatabaseImportInput(t *testing.T) {
 				t.Errorf("settings[%q] = %q, want %q", k, in.Settings[k], v)
 			}
 		}
-		for _, k := range []string{"allow_dml", "allow_file_upload", "expose_in_sqllab", "impersonate_user", "host"} {
+		for _, k := range []string{"allow_dml", "allow_file_upload", "expose_in_sqllab", "impersonate_user", "host", "superset_version"} {
 			if _, ok := in.Settings[k]; ok {
 				t.Errorf("settings[%q] should be unset when its field is nil", k)
 			}
@@ -227,6 +227,9 @@ func TestBuildDatabaseImportInput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if in.Settings["superset_version"] != "6.1.0" {
+			t.Errorf("settings[superset_version] = %q, want %q", in.Settings["superset_version"], "6.1.0")
+		}
 		if in.Settings["encrypted_extra_path_0"] != "$.credentials" || in.Settings["encrypted_extra_path_1"] != "$.token" {
 			t.Errorf("unexpected paths: %v", in.Settings)
 		}
@@ -234,9 +237,19 @@ func TestBuildDatabaseImportInput(t *testing.T) {
 			t.Errorf("unexpected ENCRYPTED_EXTRA_1: %+v", in.Secrets["ENCRYPTED_EXTRA_1"])
 		}
 
+		p60, _ := importTestParent("parent")
+		p60.Spec.Image.Tag = "6.0.0"
+		in60, err := buildDatabaseImportInput(db, p60, "")
+		if err != nil {
+			t.Fatalf("expected 6.0.0 to be accepted, got %v", err)
+		}
+		if in60.Settings["superset_version"] != "6.0.0" {
+			t.Errorf("settings[superset_version] = %q, want %q", in60.Settings["superset_version"], "6.0.0")
+		}
+
 		p5, _ := importTestParent("parent")
-		p5.Spec.Image.Tag = "6.0.0"
-		if _, err := buildDatabaseImportInput(db, p5, ""); err == nil || !strings.Contains(err.Error(), "6.1.0") {
+		p5.Spec.Image.Tag = "5.9.0"
+		if _, err := buildDatabaseImportInput(db, p5, ""); err == nil || !strings.Contains(err.Error(), "6.0.0") {
 			t.Errorf("expected version error, got %v", err)
 		}
 	})

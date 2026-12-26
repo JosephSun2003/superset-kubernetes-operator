@@ -125,7 +125,7 @@ type SupersetDatabaseSpec struct {
 	// +optional
 	URIFrom *corev1.SecretKeySelector `json:"uriFrom,omitempty"`
 	// EncryptedExtraFrom maps encrypted_extra fields to Secret keys.
-	// Requires Superset 6.1.0 or later.
+	// Requires Superset 6.0.0 or later.
 	// +optional
 	EncryptedExtraFrom []SecretJSONPathSpec `json:"encryptedExtraFrom,omitempty"`
 	// SSHTunnelFrom references the serialized SSH tunnel configuration.
